@@ -7,11 +7,15 @@ marker the gates recognise, and prints the Educate briefing.
 
   start [quick|standard|deep] [--repo | --path P... | --pr [--base B] | --commit SHA]
         [--budget N|lean|default|thorough] [--model sonnet|opus|fable]
-        [--out DIR] [--dry-run] [--json]
+        [--out DIR] [--preflight ok|skipped] [--dry-run] [--json]
                             opus / fable (Rule 8) need the user's typed OK: a
                             message starting `use opus` / `use fable` (recorded by
                             push-approve.py in .raven/state/model-ok.json, 10 min,
                             used up by start)
+                            --preflight: what the command's one-call model
+                            check found (ok) or that it could not run (skipped).
+                            Recorded in the marker and the ingested row only;
+                            the engine cannot verify it and never gates on it
                             --pr / --commit: the changed files (minus mirrors and
                             docs) plus files that import or call them; partial;
                             reuses the latest complete full run's recon
@@ -475,7 +479,8 @@ def estimate(settings: dict) -> dict:
     minutes = agents * MIN_PER_AGENT[settings["model"]]
     return {"usd_low": round(usd * 0.6, 2), "usd_high": round(usd * 1.5, 2),
             "minutes_low": max(1, int(minutes * 0.6)), "minutes_high": max(2, int(minutes * 1.5)),
-            "basis": f"{agents} agents × ${USD_PER_AGENT[settings['model']]:.2f}/agent ({settings['model']}); estimate, not billed"}
+            "basis": f"{agents} agents × ${USD_PER_AGENT[settings['model']]:.2f}/agent ({settings['model']}) "
+                     f"+ 1 model-check call (cents); estimate, not billed"}
 
 
 # ── marker ───────────────────────────────────────────────────────────────────
@@ -531,6 +536,11 @@ def briefing(settings: dict, root: Path, started: bool, marker: dict | None = No
             + ("used up by this run." if started else
                f"valid until {time.strftime('%H:%M', time.localtime(settings['model_ok']['expires']))}, "
                "used up when the run starts.")] if settings.get("model_ok") else []),
+        (f"- MODEL CHECK: {settings.get('preflight') or 'not recorded'} "
+         f"(one tiny {settings['model']} agent call before start)."
+         if started else
+         f"- MODEL CHECK: after your go-ahead and before start, one tiny {settings['model']} agent call "
+         "checks this account can use the model (a few cents). If it fails, nothing starts and you pick again."),
         "- HOW: six phases (recon → hunting → validation → findings.json → re-verify → reports). "
         "Source is read only; code is never edited. Target code runs only in an OS sandbox; "
         "without one the run is source-only and execution-dependent claims become needs_validation.",
@@ -678,6 +688,7 @@ def cmd_start(args) -> int:
     except SettingsError as exc:
         print(f"✋ raven-audit: {exc}", file=sys.stderr)
         return 2
+    settings["preflight"] = args.preflight  # informational: the engine cannot check it
     active = read_marker(root)
     if active and not args.dry_run:
         print(f"✋ raven-audit: a run is already active ({active.get('run_dir')}). "
@@ -694,7 +705,8 @@ def cmd_start(args) -> int:
             "skill_dir": str(SKILL_DIR), "skill_commit": skill_commit(),
             "settings": {k: settings[k] for k in ("depth", "budget", "model", "scope_kind",
                                                   "scope_paths", "excluded_paths", "partial",
-                                                  "diff", "baseline", "base", "model_ok")},
+                                                  "diff", "baseline", "base", "model_ok",
+                                                  "preflight")},
             "sources": settings["sources"], "estimate": estimate(settings),
             "started_at": int(now), "expires_at": int(now + MARKER_TTL_SEC),
         }
@@ -1051,7 +1063,7 @@ def build_row(root: Path, run_dir: Path, marker: dict | None, abandoned: bool) -
             "scope_count": len(settings.get("scope_paths") or meta.get("scope_paths") or []),
             "base": settings.get("base"), "diff": settings.get("diff"),
             "baseline": _home_rel(Path(settings["baseline"])) if settings.get("baseline") else None,
-            "sources": (marker or {}).get("sources"),
+            "sources": (marker or {}).get("sources"), "preflight": settings.get("preflight"),
         },
         "partial": bool(settings.get("partial", True)) or s["run_status"] != "complete",
         "run_status": s["run_status"] or "unknown", "incomplete_reason": s["incomplete_reason"],
@@ -1229,6 +1241,8 @@ def build_parser() -> argparse.ArgumentParser:
     s = sub.add_parser("start", help="resolve settings, write the marker, print the briefing")
     _settings_args(s)
     s.add_argument("--dry-run", action="store_true", help="print the briefing; write nothing")
+    s.add_argument("--preflight", choices=("ok", "skipped"),
+                   help="informational: the command's model check result (not verified here)")
     s.add_argument("--json", action="store_true")
     s.set_defaults(func=cmd_start)
     o = sub.add_parser("options", help="JSON: the questions still to ask, valid choices only")

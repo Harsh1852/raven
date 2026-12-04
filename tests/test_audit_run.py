@@ -146,6 +146,27 @@ class TestSettings(AuditRunCase):
         code, _, err = self.run_cli("start", "quick", "--model", "fable", "--out", self.out(), "--dry-run")
         self.assertEqual(code, 2, "an Opus OK does not cover Fable")
 
+    def test_preflight_is_recorded_not_gated(self):
+        code, out, err = self.run_cli("start", "quick", "--out", self.out(1), "--dry-run", "--json")
+        self.assertEqual(code, 0, err)
+        self.assertIsNone(json.loads(out)["settings"]["preflight"])
+        self.assertFalse(Path(self.out(1)).exists(), "dry run writes nothing")
+        self.assertIn("model-check call", json.loads(out)["estimate"]["basis"])
+        code, out, _ = self.run_cli("start", "quick", "--out", self.out(1), "--dry-run")
+        self.assertIn("MODEL CHECK: after your go-ahead", out)
+        with redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit) as cm:
+                self.run_cli("start", "quick", "--preflight", "maybe", "--out", self.out(1))
+        self.assertEqual(cm.exception.code, 2)
+        code, out, err = self.run_cli("start", "quick", "--preflight", "ok", "--out", self.out(1))
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.marker()["settings"]["preflight"], "ok")
+        self.assertIn("MODEL CHECK: ok", out)
+        self.run_cli("stop")
+        code, _, err = self.run_cli("start", "quick", "--out", self.out(2))  # no preflight: still starts
+        self.assertEqual(code, 0, err)
+        self.assertIsNone(self.marker()["settings"]["preflight"])
+
     def test_sonnet_needs_no_ok(self):
         code, out, err = self.run_cli("start", "quick", "--model", "sonnet", "--out", self.out(), "--dry-run", "--json")
         self.assertEqual(code, 0, err)
@@ -380,7 +401,7 @@ class TestIngest(AuditRunCase):
         self.patch = mock.patch.object(self.ar.subprocess, "run", side_effect=fake_run)
 
     def start_run(self, status="complete", findings=None):
-        self.assertEqual(self.run_cli("start", "quick", "--repo", "--out", self.out())[0], 0)
+        self.assertEqual(self.run_cli("start", "quick", "--repo", "--preflight", "ok", "--out", self.out())[0], 0)
         run = Path(self.out())
         (run / "run-metadata.json").write_text(json.dumps({
             "run_status": status, "agents_spent": 14, "profile": "quick", "budget": 15,
@@ -421,6 +442,7 @@ class TestIngest(AuditRunCase):
         self.assertEqual((r["run_status"], r["abandoned"], r["agents_spent"]), ("complete", False, 14))
         self.assertEqual(r["settings"]["depth"], "quick")
         self.assertEqual(r["settings"]["model"], "sonnet")
+        self.assertEqual(r["settings"]["preflight"], "ok")
         self.assertTrue(r["partial"])  # quick is partial
         self.assertEqual(r["source_commit"], "abc123")
         self.assertIsNotNone(r["duration_sec"])

@@ -75,6 +75,13 @@ Minor on 6.1.4. Adds a deep, on-demand audit beside Raven's always-on shallow gu
   `audit_run.py grant` (the user's own terminal command for hosts without hooks), in
   every mode. Org caps gain `allow_fable`. Fable estimate: 2x Opus by list price
   ($8/$40 vs $4/$20 per MTok), not measured.
+- Model check before a `/raven-audit` run: after the go-ahead the command launches one
+  agent on the chosen model (`Reply with the single word OK`, a few cents), Sonnet
+  included, retrying once. If it fails, `start` is not run (so a Rule 8 OK is not used up)
+  and the user picks another allowed model; no silent switch (Rule 6). `start --preflight
+  ok|skipped` goes into the marker and the ingested row, information only. A model that
+  fails mid-run: the run is recorded incomplete, stopped and reported partial. Not known:
+  whether Claude Code falls back to another model without an error when one is unavailable.
 - The directory edition skips `security-audit` (it copies `*.md` only and would drop the
   validators and schema) and `/raven-audit` (it runs a script). `skills/MANIFEST.json` paths are written POSIX on every OS.
 - The `raven-plugin-v6.1.4.zip` is not rebuilt in this change.

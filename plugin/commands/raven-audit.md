@@ -47,11 +47,23 @@ Other subcommands: `RUN status` (active run), `RUN last` (counts from the latest
      `proceed` starts the run (Educate). A click in the question tool is not a prompt, so
      it never reaches `push-approve.py` and never counts as the go-ahead.
 
-4. **Start:** run `RUN start <arguments> --json` with the same arguments. It writes the run
-   folder and the marker `.raven/state/audit-run.json` (4 h). Use the returned `marker`
-   values below; if it exits 2, show why and stop.
+4. **Model check (after the go-ahead, before `start`):** launch **one** agent with
+   `model: <the chosen model>` and the prompt `Reply with the single word OK. Do not use
+   any tools.` Do it for every model, Sonnet included. It costs a few cents and does not
+   use up the Rule 8 OK (only `start` does).
+   - It replies: go to step 5 with `--preflight ok`.
+   - It errors: retry once. Still failing → say `✋ raven-audit: <model> is not available to
+     this account: <error>` and do **not** run `start`. Run `RUN options <arguments without
+     --model>` and ask its model question (other allowed models, Sonnet first). Never
+     switch models yourself (Rule 6). The new model gets a new briefing (step 3) and a
+     new go-ahead; Opus / Fable also need their own `use …` message.
+   - This host's agent tool cannot pick a model: say so and use `--preflight skipped`.
 
-5. **Load the skill in full audit mode.** Read `<marker.skill_dir>/SKILL.md` and follow it.
+5. **Start:** run `RUN start <arguments> --preflight ok|skipped --json` with the same
+   arguments. It writes the run folder and the marker `.raven/state/audit-run.json` (4 h).
+   Use the returned `marker` values below; if it exits 2, show why and stop.
+
+6. **Load the skill in full audit mode.** Read `<marker.skill_dir>/SKILL.md` and follow it.
    This is an explicit full-audit request. Resolve setup from the marker, not by asking:
    - Skill directory: `marker.skill_dir` · Target: `marker.target` · Repo name: `marker.repo`
    - Output directory: `marker.run_dir` (already created, outside the repo)
@@ -64,7 +76,11 @@ Other subcommands: `RUN status` (active run), `RUN last` (counts from the latest
      prior recon (read-only, outside the run folder); still write this run's own copies.
    - Model: launch every delegated agent with `model: marker.settings.model`.
 
-6. **During the run:**
+7. **During the run:**
+   - A delegated agent fails because the model is unavailable (limit, quota, plan): do
+     not switch models. Record `run_status: "incomplete"` with that reason in
+     `run-metadata.json`, run `RUN stop`, report the run as partial, and suggest running
+     again with another model.
    - Write only inside `marker.run_dir`. Never edit repo source. Run target code only in
      an OS sandbox the skill accepts; otherwise source-only (`needs_validation`).
    - Validators: run `node <skill_dir>/validate-findings.cjs <run_dir>/findings.json` and
@@ -75,7 +91,7 @@ Other subcommands: `RUN status` (active run), `RUN last` (counts from the latest
    - The gates accept the marker: no router stamp needed; run-folder writes and the
      validators pass. Any repo write still needs a fresh go-ahead.
 
-7. **Finish:** after the skill's terminal state (reports written and validators pass, or
+8. **Finish:** after the skill's terminal state (reports written and validators pass, or
    `run_status: "incomplete"` recorded), run `RUN stop`, then `RUN last` and summarise:
    run folder, `run_status`, counts by verdict and severity (critical/high → P1,
    medium → P2, low/informational → P3), and anything incomplete. No exploit details.

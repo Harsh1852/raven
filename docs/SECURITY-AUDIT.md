@@ -25,12 +25,23 @@ open-source [`security-audit`](https://github.com/cloudflare/security-audit-skil
 3. `audit_run.py start … --dry-run` prints the **Educate briefing** (scope, depth, budget,
    model, cost and time estimate, files written). Nothing is written.
 4. You type `go ahead` — typed, because an answer in the question tool is not a prompt and
-   never reaches `push-approve.py`. `audit_run.py start …` creates the run folder and the marker
-   `.raven/state/audit-run.json`.
-5. The model reads the skill and runs all six phases in full audit mode with those settings.
-6. `audit_run.py stop` ends the run; `last` prints counts from the latest run folder
+   never reaches `push-approve.py`.
+5. **Model check:** the command launches one agent on the chosen model (`Reply with the
+   single word OK`, no tools, a few cents), Sonnet included, retrying once. If it still
+   fails (plan, admin limit, quota, a provider alias not set up), nothing starts: you see
+   the error and pick another allowed model, then get a new briefing and give a new
+   go-ahead. The model is never switched for you (Rule 6). The check runs before `start`,
+   so it does not use up a Rule 8 OK. `audit_run.py start … --preflight ok|skipped` then
+   creates the run folder and the marker `.raven/state/audit-run.json`; `preflight` is
+   stored in the marker and the ingested row as information only (the engine cannot
+   verify it). A host whose agent tool cannot pick a model passes `skipped`.
+6. The model reads the skill and runs all six phases in full audit mode with those settings.
+   If an agent later fails because the model became unavailable (rate limit, quota), the
+   run is recorded `incomplete`, stopped and reported as partial, with a suggestion to run
+   again on another model. No automatic switch.
+7. `audit_run.py stop` ends the run; `last` prints counts from the latest run folder
    (verdicts, confirmed severities; never titles or traces). `status` shows the active run.
-7. The `Stop` hook runs `audit_run.py ingest --pending` at the end of every turn. It is a
+8. The `Stop` hook runs `audit_run.py ingest --pending` at the end of every turn. It is a
    no-op unless the marker's run is finished (`run_status` complete or incomplete), stopped
    or expired, and it ingests each run once (`.raven/state/audit-ingested.json`). Hosts
    without a Stop hook: `audit_run.py ingest --pending` by hand, or `ingest --run DIR`.
@@ -85,6 +96,7 @@ needs the go-ahead. It expires after 4 hours (or at `stop`).
 | `route-gate.py` | Bash/Write denied once the 600 s router stamp is stale | marker stands in for the stamp (sub-agents never refresh it) |
 | `push-gate.py` | writes need `go ahead` (1 h) | writes inside the run folder, `mkdir` there, and `node <skill>/validate-*.cjs <file>` pass; **repo writes still need go ahead** |
 | `raven-skill-gate.py` | gates repo paths | paths outside the project root are never gated |
+| Model check (step 5) | not a hook: the Agent tool is outside the PreToolUse matcher (`Write\|Edit\|MultiEdit\|NotebookEdit\|Bash`), so no Raven gate sees the check call | same |
 | `push-gate.py` (Rule 8) | in every mode, Lucky and educate off included: denies any Write/Edit to `model-ok.json`, any mutating Bash that names it, and `audit_run.py grant` | same |
 
 push-gate ignores a marker whose run folder is inside the repo, contains it, is the home
@@ -123,6 +135,7 @@ Measured 2026-12-04:
 | quick, budget 15 | Sonnet 5.5 | 8 files, 1.9k lines | 15 | 11 min | $4.66 |
 | standard | Opus 5.5 | ~60 files | ~68 | ~86 min | $105.05 |
 
-`audit_run.py` estimates $0.35/agent (Sonnet) and $1.60/agent (Opus), shown as a range.
+`audit_run.py` estimates $0.35/agent (Sonnet), $1.60/agent (Opus) and $3.20/agent (Fable,
+2× Opus by list price, not measured), shown as a range, plus one model-check call (cents).
 Cost grows with target size. The quick trial used its whole budget and left 4 of 11
 candidates unvalidated (`validation_budget_exhausted`): 15 agents is tight.
