@@ -42,6 +42,14 @@ Minor on 6.1.4. Adds a deep, on-demand audit beside Raven's always-on shallow gu
   `push-gate.py` allows run-folder writes, `mkdir` there and `node <skill>/validate-*.cjs`
   (repo writes still need go ahead) and ignores markers that point into the repo or live
   over 4 h; `raven-skill-gate.py` no longer gates paths outside the project root.
+- Results feed Raven: `audit_run.py ingest --pending` (new `Stop` hook, async, a no-op
+  unless the marker's run finished, stopped or expired; once per run) writes one
+  counts-only `event: security_audit_run` row to `.raven/audit/` (settings, partial,
+  verdict / severity / P-level counts, agents, validators, commits, versions, duration,
+  estimate), runs `emit-violation.py` + `notify.py --event=incident` per confirmed
+  critical/high (≤ 10), and appends an open entry to `docs/observations/security_log.md`
+  for `/raven-harden`. `ingest --run DIR` does the same by hand. Dashboard label
+  `security_audit_run`; PRIVACY.md says where reports live.
 - The directory edition skips `security-audit` (it copies `*.md` only and would drop the
   validators and schema) and `/raven-audit` (it runs a script). `skills/MANIFEST.json` paths are written POSIX on every OS.
 - The `raven-plugin-v6.1.4.zip` is not rebuilt in this change.

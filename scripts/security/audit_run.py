@@ -10,6 +10,10 @@ marker the gates recognise, and prints the Educate briefing.
   options [same settings]   JSON: the questions still to ask (valid choices only)
   set key=value… [--unset K] save project defaults in .raven/audit.json
   status | last [--json]    the active run / counts from the latest run folder
+  ingest --run DIR | --pending
+                            one .raven/audit row (counts only), emit-violation +
+                            notify per confirmed critical/high, a security_log.md
+                            entry for /raven-harden; --pending is the Stop hook
   stop                      end the active run (marker → ended)
   validate findings|ledger FILE
                             run the vendored validator read-only; on hosts
@@ -30,12 +34,14 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import platform
 import re
 import shutil
 import stat
 import subprocess
 import sys
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 
 RAVEN_HOME = Path(__file__).resolve().parents[2]
@@ -741,6 +747,207 @@ def cmd_last(args) -> int:
     return 0
 
 
+# ── ingest (results → Raven) ─────────────────────────────────────────────────
+
+AUDIT_DIR_REL = Path(".raven") / "audit"
+INGESTED_REL = Path(".raven") / "state" / "audit-ingested.json"
+OBSERVATIONS_REL = Path("docs") / "observations" / "security_log.md"
+P_LEVEL = {"critical": "P1", "high": "P1", "medium": "P2", "low": "P3", "informational": "P3"}
+MAX_ALERTS = 10
+TERMINAL_STATES = {"complete", "completed", "incomplete"}
+
+
+def _home_rel(path: Path) -> str:
+    """~/… form, so a committed audit row never carries the user's home path."""
+    try:
+        return "~/" + Path(path).resolve().relative_to(Path.home().resolve()).as_posix()
+    except ValueError:
+        return Path(path).name
+
+
+def _raven_version() -> str:
+    try:
+        return (RAVEN_HOME / "raven-core" / "VERSION").read_text(encoding="utf-8").strip()
+    except OSError:
+        return ""
+
+
+def _ingested(root: Path) -> list:
+    data = _read_json(root / INGESTED_REL)
+    return data if isinstance(data, list) else []
+
+
+def build_row(root: Path, run_dir: Path, marker: dict | None, abandoned: bool) -> dict:
+    """One .raven/audit row: settings + counts. No titles, traces, paths or exploit detail."""
+    s = summarize_run(run_dir)
+    meta = _read_json(run_dir / "run-metadata.json")
+    meta = meta if isinstance(meta, dict) else {}
+    settings = dict((marker or {}).get("settings") or {})
+    p_levels = {"P1": 0, "P2": 0, "P3": 0}
+    for sev, n in s["confirmed_by_severity"].items():
+        if sev in P_LEVEL:
+            p_levels[P_LEVEL[sev]] += n
+    started = (marker or {}).get("started_at")
+    now = int(time.time())
+    validators = meta.get("validators") if isinstance(meta.get("validators"), dict) else None
+    src = meta.get("source_ref") if isinstance(meta.get("source_ref"), dict) else {}
+    return {
+        "ts": datetime.now(timezone.utc).isoformat(), "event": "security_audit_run",
+        "source": "audit_run", "guard": "security-audit", "project": root.name,
+        "repo": repo_name(root), "run_id": (marker or {}).get("run_id") or f"{repo_name(root)}-{run_dir.name}",
+        "run_dir": _home_rel(run_dir),
+        "settings": {
+            "depth": settings.get("depth") or meta.get("profile"), "budget": settings.get("budget") or meta.get("budget"),
+            "model": settings.get("model"), "scope_kind": settings.get("scope_kind"),
+            "scope_count": len(settings.get("scope_paths") or meta.get("scope_paths") or []),
+            "base": settings.get("base"), "sources": (marker or {}).get("sources"),
+        },
+        "partial": bool(settings.get("partial", True)) or s["run_status"] != "complete",
+        "run_status": s["run_status"] or "unknown", "incomplete_reason": s["incomplete_reason"],
+        "abandoned": abandoned, "agents_spent": s["agents_spent"],
+        "by_verdict": s["by_verdict"], "confirmed_by_severity": s["confirmed_by_severity"],
+        "p_levels": p_levels, "findings_readable": s["findings_readable"], "validators": validators,
+        "source_commit": src.get("commit"), "source_dirty": src.get("dirty", src.get("worktree_dirty")),
+        "skill": {"name": "security-audit", "upstream": "cloudflare/security-audit-skill",
+                  "commit": (marker or {}).get("skill_commit") or skill_commit()},
+        "raven_version": _raven_version(), "arms": {"raven": True, "cloudflare": True},
+        "host_os": platform.system(), "started_at": started, "ended_at": now,
+        "duration_sec": (now - int(started)) if started else None,
+        "estimate": (marker or {}).get("estimate"),
+    }
+
+
+def write_audit_row(root: Path, row: dict) -> Path:
+    """Direct JSONL append (as tool-guard.py): the emit-violation local fallback
+    writes fallback-*.log, which the dashboard does not read."""
+    day = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    path = root / AUDIT_DIR_REL / f"{day}.log"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(row) + "\n")
+    return path
+
+
+def _confirmed_high(run_dir: Path) -> list:
+    findings = _read_json(run_dir / "findings.json")
+    out = []
+    for r in findings if isinstance(findings, list) else []:
+        if isinstance(r, dict) and r.get("verdict") == "confirmed":
+            sev = (r.get("severity") or {}).get("overall_severity") if isinstance(r.get("severity"), dict) else None
+            if sev in ("critical", "high"):
+                out.append({"severity": sev, "fingerprint": str(r.get("fingerprint") or "")[:120]})
+    return out
+
+
+def alert(root: Path, row: dict, highs: list) -> int:
+    """emit-violation + notify (incident) per confirmed critical/high. Never raises."""
+    emit = RAVEN_HOME / "scripts" / "guards" / "emit-violation.py"
+    notify = RAVEN_HOME / "scripts" / "ops" / "notify.py"
+    sent = 0
+    batch = highs[:MAX_ALERTS]
+    rest = len(highs) - len(batch)
+    for i, h in enumerate(batch, 1):
+        detail = (f"security-audit run {row['run_id']}: confirmed {h['severity']} finding {i}/{len(highs)}"
+                  + (f" (+{rest} more in the report)" if rest and i == len(batch) else "")
+                  + f"; report {row['run_dir']}/REPORT.md")
+        for cmd in ([sys.executable, str(emit), "--type", "security_audit_finding", "--severity", "P1",
+                     "--detail", detail],
+                    [sys.executable, str(notify), "--event=incident", f"--detail={detail}",
+                     f"--project={root.name}"]):
+            if not Path(cmd[1]).is_file():
+                continue
+            try:
+                subprocess.run(cmd, cwd=str(root), capture_output=True, timeout=30)
+                sent += 1
+            except (OSError, subprocess.SubprocessError):
+                pass
+    return sent
+
+
+def append_observation(root: Path, row: dict, highs: list) -> Path:
+    """One open entry for /raven-harden (docs/observations/security_log.md, gitignored)."""
+    path = root / OBSERVATIONS_REL
+    path.parent.mkdir(parents=True, exist_ok=True)
+    v, p = row["by_verdict"], row["p_levels"]
+    day = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    fps = ", ".join(f"`{h['fingerprint']}` ({h['severity']})" for h in highs if h["fingerprint"]) or "none"
+    entry = (
+        f"\n### [{day}] — security-audit ({'vulnerability' if p['P1'] else 'finding'})\n\n"
+        f"**Issue:** /raven-audit run `{row['run_id']}` ({row['settings']['depth']}, "
+        f"{row['run_status']}{', partial' if row['partial'] else ''}): confirmed {v.get('confirmed', 0)} "
+        f"(P1 {p['P1']} · P2 {p['P2']} · P3 {p['P3']}), needs_validation {v.get('needs_validation', 0)}, "
+        f"rejected {v.get('rejected', 0)}. Confirmed critical/high: {fps}.\n"
+        f"**Suggested Improvement:** read `{row['run_dir']}/REPORT.md` and `NEEDS-VALIDATION.md`; fix P1 "
+        f"first with the smallest source change the report names; re-run `/raven-audit` on the changed files.\n"
+        f"**Principle:** a confirmed boundary violation is fixed at the last trusted decision point.\n"
+        f"**Platform:** security-audit (Cloudflare, vendored) via /raven-audit\n"
+        f"**Expert used:** security-audit\n"
+        f"**Search used:** no\n"
+        f"**Status:** open\n"
+    )
+    with path.open("a", encoding="utf-8") as fh:
+        fh.write(entry)
+    return path
+
+
+def ingest(root: Path, run_dir: Path, marker: dict | None, abandoned: bool = False) -> dict:
+    row = build_row(root, run_dir, marker, abandoned)
+    write_audit_row(root, row)
+    highs = _confirmed_high(run_dir)
+    row_alerts = alert(root, row, highs) if highs else 0
+    append_observation(root, row, highs)
+    done = _ingested(root)
+    done.append({"run_dir": str(run_dir.resolve()), "ts": int(time.time())})
+    p = root / INGESTED_REL
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(json.dumps(done[-200:], indent=1) + "\n", encoding="utf-8")
+    if marker and (root / MARKER_REL).is_file():
+        m = _read_json(root / MARKER_REL)
+        if isinstance(m, dict) and m.get("run_dir") == marker.get("run_dir"):
+            m["status"] = "ended" if m.get("status") == "active" else m.get("status")
+            m.setdefault("ended_at", int(time.time()))
+            m["ingested_at"] = int(time.time())
+            write_marker(root, m)
+    return {"row": row, "alerts_sent": row_alerts}
+
+
+def cmd_ingest(args) -> int:
+    root = project_root()
+    if args.pending:
+        m = _read_json(root / MARKER_REL)
+        if not isinstance(m, dict) or not m.get("run_dir") or m.get("ingested_at"):
+            return 0  # fast path for the Stop hook: nothing to do
+        run_dir = Path(m["run_dir"])
+        meta = _read_json(run_dir / "run-metadata.json")
+        status = meta.get("run_status") if isinstance(meta, dict) else None
+        live = m.get("status") == "active" and float(m.get("expires_at", 0)) > time.time()
+        if status not in TERMINAL_STATES and live:
+            return 0  # still running
+        if any(d.get("run_dir") == str(run_dir.resolve()) for d in _ingested(root)):
+            return 0
+        res = ingest(root, run_dir, m, abandoned=status not in TERMINAL_STATES)
+    else:
+        if not args.run:
+            print("✋ raven-audit: ingest needs --run DIR or --pending", file=sys.stderr)
+            return 2
+        run_dir = Path(os.path.expanduser(args.run)).resolve()
+        if not (run_dir / "run-metadata.json").is_file():
+            print(f"✋ raven-audit: {run_dir} has no run-metadata.json", file=sys.stderr)
+            return 2
+        if any(d.get("run_dir") == str(run_dir) for d in _ingested(root)) and not args.force:
+            print(f"raven-audit: {run_dir} was already ingested (--force to repeat)")
+            return 0
+        m = _read_json(root / MARKER_REL)
+        m = m if isinstance(m, dict) and Path(str(m.get("run_dir", ""))).resolve() == run_dir else None
+        res = ingest(root, run_dir, m)
+    r = res["row"]
+    print(f"🪶 raven-audit: ingested {r['run_id']} · {r['run_status']} · "
+          f"P1 {r['p_levels']['P1']} · P2 {r['p_levels']['P2']} · P3 {r['p_levels']['P3']} · "
+          f"needs_validation {r['by_verdict'].get('needs_validation', 0)} · alerts {res['alerts_sent']} "
+          f"→ .raven/audit, docs/observations/security_log.md")
+    return 0
+
+
 def _budget_arg(value: str):
     if value in BUDGET_PRESETS:
         return value
@@ -780,6 +987,11 @@ def build_parser() -> argparse.ArgumentParser:
         x = sub.add_parser(name, help=hlp)
         x.add_argument("--json", action="store_true")
         x.set_defaults(func=fn)
+    ig = sub.add_parser("ingest", help="feed a finished run into .raven/audit, notify, security_log.md")
+    ig.add_argument("--run", help="run folder to ingest")
+    ig.add_argument("--pending", action="store_true", help="Stop hook: the marker's run, once, when finished or expired")
+    ig.add_argument("--force", action="store_true", help="ingest a run folder again")
+    ig.set_defaults(func=cmd_ingest)
     st = sub.add_parser("stop", help="end the active run")
     st.set_defaults(func=cmd_stop)
     v = sub.add_parser("validate", help="run a vendored validator read-only")

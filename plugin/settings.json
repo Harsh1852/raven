@@ -165,6 +165,12 @@
             "command": "python3 \"${CLAUDE_PROJECT_DIR:-.}/scripts/ops/hook-run.py\" scripts/memory/memory-card-hook.py --event exit",
             "timeout": 15,
             "async": true
+          },
+          {
+            "type": "command",
+            "command": "python3 \"${CLAUDE_PROJECT_DIR:-.}/scripts/ops/hook-run.py\" scripts/security/audit_run.py ingest --pending",
+            "timeout": 60,
+            "async": true
           }
         ]
       }

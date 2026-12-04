@@ -13,6 +13,7 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.0.0/)
 - `/raven-audit` + `scripts/security/audit_run.py`: Educate briefing (`--dry-run`), then a 4 h run marker; Windows-safe `validate`.
 - Interactive `/raven-audit`: `options` → AskUserQuestion (only missing settings, valid choices only), `set` / `status` / `last`; go-ahead stays typed.
 - route-gate accepts the marker for the router stamp; push-gate allows run-folder writes and the read-only validators; skill gate skips paths outside the project.
+- `ingest` (Stop hook `--pending`): one counts-only `.raven/audit` row per run, P1 alerts via emit-violation + notify, a `security_log.md` entry; dashboard label; PRIVACY.md note.
 - Directory edition leaves security-audit and /raven-audit out.
 
 ## [6.0] — 2026-10-17 — Jev, local models, and the ask gate

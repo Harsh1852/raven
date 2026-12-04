@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""audit_run.py — settings precedence, org caps, marker lifecycle, validator wrapper."""
+"""audit_run.py — settings precedence, org caps, marker lifecycle, ingest, validator wrapper."""
 from __future__ import annotations
 
 import io
@@ -286,6 +286,152 @@ class TestOptions(AuditRunCase):
         self.assertEqual(last["by_verdict"], {"confirmed": 1, "needs_validation": 1})
         self.assertEqual(last["confirmed_by_severity"], {"critical": 1})
         self.assertNotIn("SECRET TITLE", json.dumps(last))  # counts only
+
+
+class TestIngest(AuditRunCase):
+    """ingest: one counts-only .raven/audit row, P1 alerts, a security_log.md entry, once."""
+
+    FINDINGS = [
+        {"verdict": "confirmed", "severity": {"overall_severity": "critical"},
+         "title": "SECRET TITLE", "fingerprint": "fp-crit-1", "trace": "EXPLOIT TRACE"},
+        {"verdict": "confirmed", "severity": {"overall_severity": "high"}, "fingerprint": "fp-high-2"},
+        {"verdict": "confirmed", "severity": {"overall_severity": "medium"}, "fingerprint": "fp-med-3"},
+        {"verdict": "confirmed", "severity": {"overall_severity": "low"}},
+        {"verdict": "needs_validation"},
+        {"verdict": "rejected"},
+    ]
+
+    def setUp(self):
+        super().setUp()
+        self.calls = []
+        real_run = subprocess.run
+        def fake_run(cmd, **kw):
+            if len(cmd) > 1 and str(cmd[1]).endswith(("emit-violation.py", "notify.py")):
+                self.calls.append((list(cmd), kw.get("cwd")))
+                return subprocess.CompletedProcess(cmd, 0, b"", b"")
+            return real_run(cmd, **kw)  # git calls made by start
+        self.patch = mock.patch.object(self.ar.subprocess, "run", side_effect=fake_run)
+
+    def start_run(self, status="complete", findings=None):
+        self.assertEqual(self.run_cli("start", "quick", "--repo", "--out", self.out())[0], 0)
+        run = Path(self.out())
+        (run / "run-metadata.json").write_text(json.dumps({
+            "run_status": status, "agents_spent": 14, "profile": "quick", "budget": 15,
+            "source_ref": {"commit": "abc123", "dirty": False}}), encoding="utf-8")
+        (run / "findings.json").write_text(json.dumps(self.FINDINGS if findings is None else findings),
+                                           encoding="utf-8")
+        return run
+
+    def rows(self):
+        out = []
+        for f in sorted((self.proj / ".raven" / "audit").glob("*.log")):
+            out += [json.loads(l) for l in f.read_text(encoding="utf-8").splitlines() if l.strip()]
+        return [r for r in out if r.get("event") == "security_audit_run"]
+
+    def test_pending_is_a_noop_without_a_marker_or_while_running(self):
+        with self.patch:
+            self.assertEqual(self.run_cli("ingest", "--pending")[0], 0)
+            self.assertFalse((self.proj / ".raven" / "audit").exists())
+            self.start_run(status="in_progress")
+            self.assertEqual(self.run_cli("ingest", "--pending"), (0, "", ""))
+        self.assertEqual(self.rows(), [])
+        self.assertEqual(self.marker()["status"], "active")
+        self.assertEqual(self.calls, [])
+
+    def test_finished_run_is_ingested_once_with_counts_only(self):
+        with self.patch:
+            self.start_run()
+            code, out, _ = self.run_cli("ingest", "--pending")
+            self.assertEqual(code, 0)
+            self.assertIn("P1 2", out)
+            self.assertEqual(self.run_cli("ingest", "--pending"), (0, "", ""))  # once
+        rows = self.rows()
+        self.assertEqual(len(rows), 1)
+        r = rows[0]
+        self.assertEqual(r["by_verdict"], {"confirmed": 4, "needs_validation": 1, "rejected": 1})
+        self.assertEqual(r["p_levels"], {"P1": 2, "P2": 1, "P3": 1})
+        self.assertEqual(r["confirmed_by_severity"], {"critical": 1, "high": 1, "medium": 1, "low": 1})
+        self.assertEqual((r["run_status"], r["abandoned"], r["agents_spent"]), ("complete", False, 14))
+        self.assertEqual(r["settings"]["depth"], "quick")
+        self.assertEqual(r["settings"]["model"], "sonnet")
+        self.assertTrue(r["partial"])  # quick is partial
+        self.assertEqual(r["source_commit"], "abc123")
+        self.assertIsNotNone(r["duration_sec"])
+        blob = json.dumps(r)
+        for secret in ("SECRET TITLE", "EXPLOIT TRACE", "fp-crit-1", str(self.proj)):
+            self.assertNotIn(secret, blob)
+        m = self.marker()
+        self.assertEqual(m["status"], "ended")
+        self.assertIn("ingested_at", m)
+
+    def test_alerts_only_for_confirmed_critical_and_high(self):
+        with self.patch:
+            self.start_run()
+            self.run_cli("ingest", "--pending")
+        emits = [c for c, _ in self.calls if c[1].endswith("emit-violation.py")]
+        notes = [c for c, _ in self.calls if c[1].endswith("notify.py")]
+        self.assertEqual((len(emits), len(notes)), (2, 2))
+        self.assertIn("--severity", emits[0])
+        self.assertEqual(emits[0][emits[0].index("--severity") + 1], "P1")
+        self.assertIn("--event=incident", notes[0])
+        self.assertTrue(all(cwd == str(self.proj) for _, cwd in self.calls))
+        for c, _ in self.calls:
+            self.assertNotIn("SECRET TITLE", " ".join(c))
+            self.assertNotIn("EXPLOIT TRACE", " ".join(c))
+
+    def test_alerts_are_capped(self):
+        many = [{"verdict": "confirmed", "severity": {"overall_severity": "high"}}] * 13
+        with self.patch:
+            self.start_run(findings=many)
+            self.run_cli("ingest", "--pending")
+        emits = [c for c, _ in self.calls if c[1].endswith("emit-violation.py")]
+        self.assertEqual(len(emits), self.ar.MAX_ALERTS)
+        self.assertIn("+3 more", emits[-1][emits[-1].index("--detail") + 1])
+
+    def test_no_alert_without_confirmed_high(self):
+        with self.patch:
+            self.start_run(findings=[{"verdict": "needs_validation"}])
+            self.run_cli("ingest", "--pending")
+        self.assertEqual(self.calls, [])
+        self.assertEqual(self.rows()[0]["p_levels"], {"P1": 0, "P2": 0, "P3": 0})
+
+    def test_observation_entry_for_raven_harden(self):
+        with self.patch:
+            self.start_run()
+            self.run_cli("ingest", "--pending")
+        log = (self.proj / "docs" / "observations" / "security_log.md").read_text(encoding="utf-8")
+        self.assertIn("— security-audit (vulnerability)", log)
+        self.assertIn("**Status:** open", log)
+        self.assertIn("`fp-crit-1` (critical)", log)
+        self.assertNotIn("SECRET TITLE", log)
+        self.assertNotIn("EXPLOIT TRACE", log)
+
+    def test_expired_or_stopped_run_is_ingested_as_abandoned(self):
+        with self.patch:
+            self.start_run(status="in_progress")
+            self.run_cli("stop")
+            self.run_cli("ingest", "--pending")
+        r = self.rows()[0]
+        self.assertTrue(r["abandoned"])
+        self.assertTrue(r["partial"])
+
+    def test_ingest_run_dir_by_hand(self):
+        with self.patch:
+            run = self.start_run(findings=[])
+            self.run_cli("stop")
+            m = self.marker(); m.pop("ingested_at", None)
+            code, _, err = self.run_cli("ingest")
+            self.assertEqual(code, 2)
+            self.assertIn("--run DIR", err)
+            self.assertEqual(self.run_cli("ingest", "--run", str(run))[0], 0)
+            self.assertIn("already ingested", self.run_cli("ingest", "--run", str(run))[1])
+            self.assertEqual(self.run_cli("ingest", "--run", str(run), "--force")[0], 0)
+            self.assertEqual(self.run_cli("ingest", "--run", str(self.out_base))[0], 2)
+        self.assertEqual(len(self.rows()), 2)
+        # the marker-based Stop hook does not ingest it a third time
+        with self.patch:
+            self.assertEqual(self.run_cli("ingest", "--pending"), (0, "", ""))
+        self.assertEqual(len(self.rows()), 2)
 
 
 class TestRouteGate(AuditRunCase):

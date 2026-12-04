@@ -69,3 +69,6 @@ Other subcommands: `RUN status` (active run), `RUN last` (counts from the latest
    `run_status: "incomplete"` recorded), run `RUN stop`, then `RUN last` and summarise:
    run folder, `run_status`, counts by verdict and severity (critical/high → P1,
    medium → P2, low/informational → P3), and anything incomplete. No exploit details.
+   The `Stop` hook then feeds the run into Raven (`RUN ingest --pending`: one counts-only
+   `.raven/audit` row, P1 alerts, a `security_log.md` entry). A host without Stop hooks:
+   run `RUN ingest --pending` yourself (a repo write: it needs the go-ahead).

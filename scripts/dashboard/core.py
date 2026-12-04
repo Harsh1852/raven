@@ -3544,6 +3544,7 @@ def write_raven_dashboard(metadata: dict, metrics: Optional[dict] = None) -> Pat
         "incident": "P1/P2 incident notify was attempted.",
         "violation": "Policy/style/CVE/secret rule recorded a violation.",
         "approval": "An approval/override was logged.",
+        "security_audit_run": "A /raven-audit run was ingested (counts by verdict and P-level; report in ~/security-audit-skill/).",
     }
     if hasattr(guards, "items"):
         g_rows = "".join(

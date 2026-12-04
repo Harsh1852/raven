@@ -17,6 +17,8 @@ Data that stays on your machine or your own infrastructure:
 | Manifest (project config, stack, libraries) | Your Git repo |
 | Secrets file (API keys, email addresses) | Local only — never committed |
 | Session state (claude-mem backups) | Local only |
+| `/raven-audit` reports (findings, traces, coverage) | Local only — `~/security-audit-skill/<repo>/run-N/`, outside the repo, never committed or uploaded by Raven |
+| `/raven-audit` summary row (counts and settings only) | `.raven/audit/YYYY-MM-DD.log`; a P1 alert sends counts and the report path, never titles or traces, via your `notify.py` setup |
 
 ---
 
@@ -28,6 +30,8 @@ Raven optionally calls two external services:
 
 **PyPI Safety DB** — used for CVE tier-1 checks. Sends library names and versions only. No authentication required.
 
+**Your Claude host** — `/raven-audit` is an agent run like any other Claude Code session: the files in its scope are read by the model you chose (Sonnet or Opus) through your own Claude account, under that provider's terms. Raven adds no other recipient.
+
 ---
 
 ## What Raven Does Not Do
@@ -35,7 +39,7 @@ Raven optionally calls two external services:
 - Does not sell or share any data
 - Does not phone home to Giggso servers
 - Does not collect telemetry or usage metrics
-- Does not transmit source code to any external service
+- Does not transmit source code to any external service of its own (agent runs such as `/raven-audit` go only to your Claude host)
 - Does not store credentials beyond your local machine
 
 ---

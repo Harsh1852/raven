@@ -162,6 +162,12 @@
             "timeout": 15,
             "async": true,
             "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/scripts/ops/hook-run.py\" scripts/memory/memory-card-hook.py --event exit"
+          },
+          {
+            "type": "command",
+            "timeout": 60,
+            "async": true,
+            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/scripts/ops/hook-run.py\" scripts/security/audit_run.py ingest --pending"
           }
         ]
       }

@@ -29,6 +29,22 @@ open-source [`security-audit`](https://github.com/cloudflare/security-audit-skil
 5. The model reads the skill and runs all six phases in full audit mode with those settings.
 6. `audit_run.py stop` ends the run; `last` prints counts from the latest run folder
    (verdicts, confirmed severities; never titles or traces). `status` shows the active run.
+7. The `Stop` hook runs `audit_run.py ingest --pending` at the end of every turn. It is a
+   no-op unless the marker's run is finished (`run_status` complete or incomplete), stopped
+   or expired, and it ingests each run once (`.raven/state/audit-ingested.json`). Hosts
+   without a Stop hook: `audit_run.py ingest --pending` by hand, or `ingest --run DIR`.
+
+## Results in Raven
+
+| Where | What |
+|---|---|
+| `.raven/audit/YYYY-MM-DD.log` | one `event: security_audit_run` row, written directly: settings (depth, budget, model, scope kind and file count, sources), `partial`, `run_status`, `abandoned`, agents spent, counts by verdict, confirmed counts by severity and P-level (critical/high → P1, medium → P2, low/informational → P3), validators used, source commit, skill commit, Raven version, host OS, duration, the estimate. Counts only: no titles, traces or code |
+| `emit-violation.py` + `notify.py --event=incident` | one per confirmed critical/high (at most 10, the last says how many more): run id, severity, `n/N`, report path |
+| `docs/observations/security_log.md` (gitignored) | one `open` entry per run for `/raven-harden`, with confirmed critical/high fingerprints |
+| Dashboard | the row counts under guard events as `security_audit_run` |
+
+Without an OS sandbox (Windows) every finding stays `needs_validation`, so no P1 alert fires;
+the row still records the counts.
 
 The skill is guidance-only unless loaded this way; `raven-security` and the triage router
 point full-audit asks at `/raven-audit` (Rule 6), and audit asks tier COMPLEX, never Haiku.
@@ -69,7 +85,7 @@ needs the go-ahead. It expires after 4 hours (or at `stop`).
 
 push-gate ignores a marker whose run folder is inside the repo, contains it, is the home
 folder or a near-root path, or that lives longer than 4 hours. `audit_run.py options`,
-`status`, `last`, `validate` and `start --dry-run` are read-only (`set` and `start` write).
+`status`, `last`, `validate` and `start --dry-run` are read-only (`set`, `start` and `ingest` write).
 
 ## Windows
 
