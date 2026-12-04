@@ -63,6 +63,10 @@ Minor on 6.1.4. Adds a deep, on-demand audit beside Raven's always-on shallow gu
   Before this, installer and zip installs got `/raven-audit` with nothing behind it.
   Alerts find `emit-violation.py` / `notify.py` in the flat installed layout too, and
   `.claude/skills/` is out of the default audit scope. Installer comments: 36 skills.
+- Setup reports Node for `/raven-audit`: `audit_run.py node-check` (read-only, ASCII,
+  always exit 0) says `direct`, `wrapper` (Windows Node without `O_NOFOLLOW`) or
+  `missing`; `setup/sr-06-verify.sh` and `raven-setup.ps1` print it as information,
+  never an error, and `sr-06` checks the installed skill and engine.
 - The directory edition skips `security-audit` (it copies `*.md` only and would drop the
   validators and schema) and `/raven-audit` (it runs a script). `skills/MANIFEST.json` paths are written POSIX on every OS.
 - The `raven-plugin-v6.1.4.zip` is not rebuilt in this change.

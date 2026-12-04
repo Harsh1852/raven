@@ -19,6 +19,7 @@ marker the gates recognise, and prints the Educate briefing.
                             notify per confirmed critical/high, a security_log.md
                             entry for /raven-harden; --pending is the Stop hook
   stop                      end the active run (marker → ended)
+  node-check                one line for setup: direct | wrapper | missing (Node)
   validate findings|ledger FILE
                             run the vendored validator read-only; on hosts
                             whose Node lacks O_NOFOLLOW (Windows) Raven does
@@ -536,6 +537,30 @@ def node_has_safe_open(node: str) -> bool:
         return out.returncode == 0
     except (OSError, subprocess.SubprocessError):
         return False
+
+
+def node_status() -> tuple:
+    """(status, version, message): direct | wrapper | missing. ASCII only: setup
+    scripts capture it through pipes that may not be UTF-8 (PowerShell 5.1)."""
+    node = _node()
+    if not node:
+        return ("missing", "none", "/raven-audit needs Node.js for its validators (https://nodejs.org); "
+                                "the rest of Raven does not")
+    try:
+        ver = subprocess.run([node, "--version"], capture_output=True, text=True, timeout=10).stdout.strip() or "?"
+    except (OSError, subprocess.SubprocessError):
+        ver = "?"
+    if node_has_safe_open(node):
+        return ("direct", ver, "/raven-audit validators run directly")
+    return ("wrapper", ver, "this Node has no O_NOFOLLOW/O_NONBLOCK (Windows); /raven-audit validates "
+                            "through audit_run.py validate (same validator code)")
+
+
+def cmd_node_check(_args) -> int:
+    """Informational for setup: never fails."""
+    status, ver, msg = node_status()
+    print(f"{status} {ver} - {msg}")
+    return 0
 
 
 def safe_read(path: Path) -> bytes:
@@ -1154,6 +1179,8 @@ def build_parser() -> argparse.ArgumentParser:
     ig.set_defaults(func=cmd_ingest)
     st = sub.add_parser("stop", help="end the active run")
     st.set_defaults(func=cmd_stop)
+    nc = sub.add_parser("node-check", help="setup: is Node there, and do the validators run directly?")
+    nc.set_defaults(func=cmd_node_check)
     v = sub.add_parser("validate", help="run a vendored validator read-only")
     v.add_argument("kind", choices=sorted(VALIDATORS))
     v.add_argument("file")

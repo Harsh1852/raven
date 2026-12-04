@@ -410,6 +410,17 @@ Write-Host ""
 Write-OK "manifest.json valid"
 Write-OK ".gitignore present"
 Write-OK "CLAUDE.md installed"
+# /raven-audit needs Node for its validators: informational, never an error
+$auditEngine = Join-Path $RAVEN_DIR "scripts\security\audit_run.py"
+if (Test-Path $auditEngine) {
+    $nodeLine = (python $auditEngine node-check 2>$null | Select-Object -First 1)
+    if ($nodeLine) {
+        $nodeParts = "$nodeLine" -split ' - ', 2
+        $nodeHead = $nodeParts[0] -split ' '
+        if ($nodeHead[0] -eq "missing") { Write-Warn "node not found -- $($nodeParts[1])" }
+        else { Write-OK "node $($nodeHead[1]) -- $($nodeParts[1])" }
+    }
+}
 Write-Host ""
 
 # Show what Raven will enforce

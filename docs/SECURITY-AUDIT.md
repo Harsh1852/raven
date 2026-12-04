@@ -88,7 +88,16 @@ needs the go-ahead. It expires after 4 hours (or at `stop`).
 
 push-gate ignores a marker whose run folder is inside the repo, contains it, is the home
 folder or a near-root path, or that lives longer than 4 hours. `audit_run.py options`,
-`status`, `last`, `validate` and `start --dry-run` are read-only (`set`, `start` and `ingest` write).
+`status`, `last`, `validate`, `node-check` and `start --dry-run` are read-only (`set`, `start` and `ingest` write).
+
+## Node
+
+Both validator paths run Node. `audit_run.py node-check` prints one ASCII line and always
+exits 0: `direct <version>` (validators run as shipped), `wrapper <version>` (Node without
+`O_NOFOLLOW`/`O_NONBLOCK`, so `audit_run.py validate` is used) or `missing none` (install
+Node.js before a billed run). `setup/sr-06-verify.sh` and `raven-setup.ps1` print it during
+setup as information, never as an error; `sr-06` also checks that the skill and engine
+were installed.
 
 ## Windows
 

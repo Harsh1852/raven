@@ -9,8 +9,12 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import importlib.util
+import io
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 ENGINE = ROOT / "scripts" / "security" / "audit_run.py"
@@ -73,6 +77,36 @@ class InstalledLayoutCase(unittest.TestCase):
         self.assertIn("--severity P1", hit.read_text(encoding="utf-8"))
 
 
+class TestNodeCheck(unittest.TestCase):
+    """audit_run.py node-check: one ASCII line for the setup scripts, always exit 0."""
+
+    def setUp(self):
+        spec = importlib.util.spec_from_file_location("audit_run_node_check", ENGINE)
+        self.ar = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.ar)
+
+    def line(self):
+        out = io.StringIO()
+        with redirect_stdout(out):
+            self.assertEqual(self.ar.main(["node-check"]), 0)
+        text = out.getvalue().strip()
+        text.encode("ascii")  # PowerShell 5.1 pipes are not UTF-8
+        return text
+
+    def test_missing(self):
+        with mock.patch.object(self.ar, "_node", return_value=None):
+            self.assertRegex(self.line(), r"^missing none - /raven-audit needs Node\.js")
+
+    def test_direct_and_wrapper(self):
+        ver = subprocess.CompletedProcess([], 0, "v22.11.0\n", "")
+        with mock.patch.object(self.ar, "_node", return_value="node"), \
+             mock.patch.object(self.ar.subprocess, "run", return_value=ver):
+            with mock.patch.object(self.ar, "node_has_safe_open", return_value=True):
+                self.assertEqual(self.line(), "direct v22.11.0 - /raven-audit validators run directly")
+            with mock.patch.object(self.ar, "node_has_safe_open", return_value=False):
+                self.assertRegex(self.line(), r"^wrapper v22\.11\.0 - .*audit_run\.py validate")
+
+
 @unittest.skipUnless(shutil.which("bash") and os.name != "nt",
                      "runs the real installer; Windows bash mangles temp paths")
 class TestProjectInstaller(unittest.TestCase):
@@ -95,6 +129,15 @@ class TestProjectInstaller(unittest.TestCase):
             # other skills keep the old SKILL.md (+ rules/) copy
             andie = proj / ".claude" / "skills" / "andie"
             self.assertEqual(sorted(p.name for p in andie.iterdir() if p.is_file()), ["SKILL.md"])
+            # sr-06 verifies the install and prints the Node line (never an error)
+            env6 = {**env, "PROJECT": "proj", "MODE": "code"}
+            v = subprocess.run(["bash", str(ROOT / "setup" / "sr-06-verify.sh")],
+                               capture_output=True, text=True, env=env6, timeout=60)
+            self.assertIn("security-audit skill (/raven-audit)", v.stdout)
+            self.assertIn("audit_run.py (/raven-audit)", v.stdout)
+            self.assertRegex(v.stdout, r"node (v\S+|not found) — ")
+            self.assertNotIn("❌ security-audit skill", v.stdout)
+            self.assertNotIn("❌ audit_run.py", v.stdout)
 
 
 if __name__ == "__main__":

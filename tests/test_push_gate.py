@@ -266,7 +266,7 @@ class TestAuditRunMarker(unittest.TestCase):
     def test_read_only_audit_run_subcommands_always_pass(self):
         (self.root / ".raven" / "state" / "audit-run.json").unlink()
         self.assertTrue(gate.bash_is_read_only("python3 scripts/security/audit_run.py validate ledger x.json"))
-        for sub in ("options quick --repo", "status --json", "last"):
+        for sub in ("options quick --repo", "status --json", "last", "node-check"):
             self.assertTrue(gate.bash_is_read_only(f"python3 scripts/security/audit_run.py {sub}"), sub)
         self.assertFalse(gate.bash_is_read_only("python3 scripts/security/audit_run.py set depth=quick"))
         self.assertTrue(gate.bash_is_read_only("python3 scripts/security/audit_run.py start quick --dry-run"))

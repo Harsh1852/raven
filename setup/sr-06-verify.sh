@@ -20,6 +20,8 @@ chk "$PROJECT_DIR/.claude/skills/andie/SKILL.md"           "andie skill"
 chk "$PROJECT_DIR/.claude/scripts/cve-check.py"            "cve-check.py"
 chk "$PROJECT_DIR/.claude/scripts/secret-scan.py"          "secret-scan.py"
 chk "$PROJECT_DIR/.claude/scripts/audit-log.py"            "audit-log.py"
+chk "$PROJECT_DIR/.claude/skills/security-audit/validate-findings.cjs" "security-audit skill (/raven-audit)"
+chk "$PROJECT_DIR/.claude/scripts/security/audit_run.py"  "audit_run.py (/raven-audit)"
 chk "$PROJECT_DIR/.git/hooks/pre-commit"                   "pre-commit hook"
 chk "$PROJECT_DIR/.raven/manifest.json"               "manifest.json"
 chk "$PROJECT_DIR/.raven/manifest.secrets.json"       "manifest.secrets.json"
@@ -33,6 +35,20 @@ except Exception as e:
     print(f'  \033[0;31m❌ manifest.json invalid: {e}\033[0m')
     sys.exit(1)
 "
+
+# /raven-audit needs Node for its validators: informational, never an error
+AUDIT_ENGINE="$PROJECT_DIR/.claude/scripts/security/audit_run.py"
+[ -f "$AUDIT_ENGINE" ] || AUDIT_ENGINE="${SR_REPO_DIR:-.}/scripts/security/audit_run.py"
+if [ -f "$AUDIT_ENGINE" ]; then
+    NODE_LINE=$(python3 "$AUDIT_ENGINE" node-check 2>/dev/null)
+    NODE_ST="${NODE_LINE%% *}"; NODE_REST="${NODE_LINE#* }"
+    NODE_VER="${NODE_REST%% - *}"; NODE_MSG="${NODE_REST#* - }"
+    case "$NODE_ST" in
+        direct)  echo -e "  ${G}✅ node $NODE_VER — $NODE_MSG${N}" ;;
+        wrapper) echo -e "  ${G}✅ node $NODE_VER — $NODE_MSG${N}" ;;
+        *)       echo -e "  ⚠️  node not found — $NODE_MSG" ;;
+    esac
+fi
 
 SPERM=$(stat -f "%Mp%Lp" "$PROJECT_DIR/.raven/manifest.secrets.json" 2>/dev/null || \
         stat -c "%a"     "$PROJECT_DIR/.raven/manifest.secrets.json" 2>/dev/null)
