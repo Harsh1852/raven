@@ -17,6 +17,7 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.0.0/)
 - `--pr` / `--commit` / `--base`: partial diff audits (changed files + importers) that reuse the last full run's recon; "This PR" / "Last commit" options when a diff exists.
 - Core edition ships the skill (`core/skills/security-audit/`, pinned) and the engine: installers copy vendored skills whole and install `scripts/security/audit_run.py`; the plugin zip packs `scripts/security/`.
 - Setup prints a Node line for /raven-audit (`audit_run.py node-check`: direct / wrapper / missing), informational only.
+- Rule 8 for /raven-audit: Opus and Fable need a typed `use opus` / `use fable` (recorded by push-approve, used up by start, unwritable by the model); `--confirm-opus` removed; `allow_fable` org cap.
 - Directory edition leaves security-audit and /raven-audit out.
 
 ## [6.0] — 2026-10-17 — Jev, local models, and the ask gate

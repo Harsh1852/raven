@@ -15,7 +15,7 @@ open-source [`security-audit`](https://github.com/cloudflare/security-audit-skil
 
 ## Flow
 
-1. `/raven-audit [quick|standard|deep] [--repo | --path P... | --pr [--base B] | --commit SHA] [--budget N|lean|default|thorough] [--model sonnet|opus] [--out DIR]`
+1. `/raven-audit [quick|standard|deep] [--repo | --path P... | --pr [--base B] | --commit SHA] [--budget N|lean|default|thorough] [--model sonnet|opus|fable] [--out DIR]`
 2. Missing settings: `audit_run.py options …` returns JSON for at most 4 questions (scope,
    depth, budget, model) with only valid choices, a recommended pick and a cost estimate
    each. The model asks them with `AskUserQuestion` (2–4 options each); hosts without it
@@ -58,7 +58,7 @@ Precedence: **options → `.raven/audit.json` → org caps → defaults.**
 |---|---|---|
 | depth | `standard` (the skill's default) | `quick` · `standard` · `deep` |
 | budget | quick 15 · standard 50 · deep 120 | the skill's max agent invocations, or a preset: `lean` ×0.6, `default`, `thorough` ×1.6 (an org cap limits a preset and the option says so); minimum 6 (quick) / 7 |
-| model | `sonnet` | `opus` needs the user's explicit OK in the conversation (`--confirm-opus`, Rule 8); picking it in the question is that OK; it is never a saved default |
+| model | `sonnet` | `opus` and `fable` need the user's typed OK (Rule 8): a message that starts with `use opus` / `use fable`. `push-approve.py` records it in `.raven/state/model-ok.json` (10 min, one model, used up by `start`); a click in the question is not the OK; neither is ever a saved default. Hosts without Raven's hooks: the user types `audit_run.py grant opus` in their own terminal |
 | out | `~/security-audit-skill/<repo>/run-N` | must be a new folder outside the repo |
 | scope | whole repo minus `core/`, `plugin/`, `raven-core/`, `.claude/scripts/`, `.claude/skills/`, `directory/`, `docs/`, top-level `*.md` | `--path` (repeatable) for a scoped run; scoped and quick runs are partial |
 | diff scope | — | `--pr` (`git diff --name-only origin/<base>...HEAD`; `--base`, default `origin/HEAD`, else `main`/`master`) or `--commit SHA`: the changed files that still exist, minus the excludes above, plus up to 40 in-scope source files that import a changed module or name a changed file's path. Always partial. `options` offers **This PR** and **Last commit** with file counts and a cost estimate, and hides each when its diff is empty |
@@ -70,7 +70,7 @@ Precedence: **options → `.raven/audit.json` → org caps → defaults.**
 `/usr/local/raven/` or `C:\Program Files\Raven\`):
 
 ```json
-{"security_audit": {"max_budget": 50, "depths": ["quick", "standard"], "allow_opus": false}}
+{"security_audit": {"max_budget": 50, "depths": ["quick", "standard"], "allow_opus": false, "allow_fable": false}}
 ```
 
 A value above a cap is refused with the reason, never silently lowered.
@@ -85,6 +85,7 @@ needs the go-ahead. It expires after 4 hours (or at `stop`).
 | `route-gate.py` | Bash/Write denied once the 600 s router stamp is stale | marker stands in for the stamp (sub-agents never refresh it) |
 | `push-gate.py` | writes need `go ahead` (1 h) | writes inside the run folder, `mkdir` there, and `node <skill>/validate-*.cjs <file>` pass; **repo writes still need go ahead** |
 | `raven-skill-gate.py` | gates repo paths | paths outside the project root are never gated |
+| `push-gate.py` (Rule 8) | in every mode, Lucky and educate off included: denies any Write/Edit to `model-ok.json`, any mutating Bash that names it, and `audit_run.py grant` | same |
 
 push-gate ignores a marker whose run folder is inside the repo, contains it, is the home
 folder or a near-root path, or that lives longer than 4 hours. `audit_run.py options`,

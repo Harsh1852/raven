@@ -103,6 +103,9 @@ requires the same loop; off is still that JSON, not a missing hook.
 4. **Confirmation (max 150 words, bullets)** — what changed.
 5. **Reset** — any later message that is not approval clears `.push-approved`.
 
+Rule 8 for `/raven-audit`: a message that starts with `use opus` / `use fable` is the OK for one run
+(`.raven/state/model-ok.json`, 10 min). Only `push-approve.py` writes it; `push-gate.py` denies the model.
+
 Turn **off**: user says `educate off` or `Lucky` (persists until `educate on`).
 Read-only Bash always passes — including `python3 … --status`, `python3 -m unittest`,
 `python3 scripts/memory/educate.py` (no `--set`). Approval TTL 1 hour.

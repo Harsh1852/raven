@@ -4,6 +4,10 @@
   educate off | auto | Lucky  → persist .raven/educate.json mode=off
   educate on | guided         → persist mode=guided
   go ahead / approved / GO    → .raven/.push-approved (one turn)
+  use opus | use fable        → .raven/state/model-ok.json (Rule 8 OK: one
+                                /raven-audit run, 10 min). Only a message that
+                                starts with those words; push-gate denies the
+                                model any write to that file.
 
 Any other message clears leftover .push-approved.
 Does not delete educate.json. Fail-soft.
@@ -13,6 +17,7 @@ import json
 import os
 import re
 import sys
+import time
 
 APPROVAL_PATTERN = re.compile(
     r"(?:\bgo[- ]?ahead\b|\bapproved?\b|\bproceed\b|\bship it\b|\blgtm\b"
@@ -42,6 +47,12 @@ QUOTED_PATTERN = re.compile(
     r"|(?m:^[ \t]*>[^\n]*)",
     re.DOTALL,
 )
+# Rule 8: Opus and Fable need the user's explicit OK. Only the start of the user's
+# own words counts, so "don't use opus" or a pasted report never grants it.
+MODEL_OK_PATTERN = re.compile(
+    r"^\s*(?:yes[,.!]?\s+)?(?:please\s+)?use\s+(opus|fable)\b", re.IGNORECASE)
+MODEL_OK_TTL_SEC = 600
+
 LONG_MESSAGE = 400  # beyond this, a keyword only counts at the start or end
 WINDOW = 120
 
@@ -84,10 +95,34 @@ def current_mode() -> str:
     return "off" if mode in ("off", "auto", "lucky") else "guided"
 
 
+def record_model_ok(text: str) -> None:
+    """Write the Rule 8 OK for the model the user named. Never raises."""
+    m = MODEL_OK_PATTERN.match(text)
+    if not m:
+        return
+    model = m.group(1).lower()
+    path = raven_path("state", "model-ok.json")
+    try:
+        with open(path, encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, ValueError):
+        data = {}
+    grants = data.get("grants") if isinstance(data, dict) and isinstance(data.get("grants"), dict) else {}
+    now = int(time.time())
+    grants[model] = {"at": now, "expires": now + MODEL_OK_TTL_SEC, "source": "prompt"}
+    write_file(path, json.dumps({"schema": 1, "grants": grants}, indent=2) + "\n")
+    print(f"🔐 RULE 8: {model.capitalize()} OK recorded from your message: one /raven-audit run, "
+          f"valid 10 min.")
+
+
 def main() -> None:
     payload = json.load(sys.stdin)
     prompt = payload.get("prompt", "") or ""
     text = own_words(prompt)
+    try:
+        record_model_ok(text)
+    except Exception:
+        pass
 
     if matches(OFF_PATTERN, text):
         set_educate("off")

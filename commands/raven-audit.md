@@ -1,7 +1,7 @@
 ---
 name: raven-audit
 description: Full security audit of this repo with the vendored Cloudflare security-audit skill (six phases, many agents, billed). Use only when the user explicitly asks for a full audit or pen test.
-argument-hint: "[quick|standard|deep] [--repo | --path P... | --pr [--base B] | --commit SHA] [--budget N|lean|default|thorough] [--model sonnet|opus] [--out DIR]"
+argument-hint: "[quick|standard|deep] [--repo | --path P... | --pr [--base B] | --commit SHA] [--budget N|lean|default|thorough] [--model sonnet|opus|fable] [--out DIR]"
 ---
 
 # /raven-audit
@@ -17,7 +17,7 @@ the user's typed go-ahead.
 `${CLAUDE_PLUGIN_ROOT}/scripts/security/audit_run.py` (plugin). If none exists, say
 `/raven-audit is not installed here (no audit_run.py)` and stop.
 Other subcommands: `RUN status` (active run), `RUN last` (counts from the latest run),
-`RUN set depth=quick budget=lean` (project defaults; opus is never a saved default).
+`RUN set depth=quick budget=lean` (project defaults; opus and fable are never saved defaults).
 
 ## Steps
 
@@ -34,12 +34,15 @@ Other subcommands: `RUN status` (active run), `RUN last` (counts from the latest
      (`1. label — description`), ask the user to reply with numbers, and wait.
    - Build the arguments: `$ARGUMENTS` + `start_args` + the chosen options' `args`. An
      `Other` answer to the scope question is a folder: `--path <their text>`.
-   - Opus: Rule 8 — never pick it yourself. Choosing the Opus option in the question is
-     the user's explicit OK (its args carry `--confirm-opus`). If `--model opus` came in
-     `$ARGUMENTS` instead, ask in plain words first and add `--confirm-opus` only on yes.
+   - Opus / Fable (Rule 8): never pick them yourself, and a click in the question is not the
+     OK. When the arguments name `--model opus` or `--model fable`, ask the user to send a
+     message that starts with `use opus` (or `use fable`) and wait. Their message is
+     recorded by the `push-approve.py` hook (`.raven/state/model-ok.json`, 10 min, one run).
+     Never write that file or run `RUN grant` yourself: push-gate denies both.
 
 3. **Briefing (writes nothing):** run `RUN start <arguments> --dry-run`.
-   - Exit 2: show the `✋ raven-audit:` line, re-ask that one setting, repeat.
+   - Exit 2: show the `✋ raven-audit:` line, re-ask that one setting, repeat. If it asks
+     for `use opus` / `use fable`, wait for that message (or a different model choice).
    - Print the briefing as it is. **STOP and wait.** Only a typed `go ahead` / `approved` /
      `proceed` starts the run (Educate). A click in the question tool is not a prompt, so
      it never reaches `push-approve.py` and never counts as the go-ahead.

@@ -18,6 +18,11 @@ parser cannot understand is treated as a write.
 4 h max), writes inside its run folder (outside the repo), `mkdir` there, and
 `node <skill>/validate-*.cjs <file>` (the vendored validators only read) pass
 without a fresh go-ahead. Every other write still needs one.
+
+Rule 8: .raven/state/model-ok.json (the user's typed `use opus` / `use fable`,
+written by push-approve.py) is never writable by the model: any Write/Edit to
+it, any mutating Bash that names it, and `audit_run.py grant` are denied in
+every mode, Lucky and educate off included.
 """
 
 import ast
@@ -102,6 +107,13 @@ AUDIT_MARKER_REL = os.path.join(".raven", "state", "audit-run.json")
 AUDIT_MAX_TTL_SEC = 4 * 3600 + 60
 AUDIT_VALIDATORS = {"validate-findings.cjs", "validate-coverage-ledger.cjs"}
 MKDIR_FLAGS_OK = {"-p", "--parents"}
+MODEL_OK_NAME = "model-ok.json"
+AUDIT_GRANT = re.compile(r"audit_run\.py[\"']?\s+grant\b")
+MODEL_OK_NOTICE = (
+    "🔐 Rule 8: the Opus/Fable OK is the user's to give. Ask them to send a message that "
+    "starts with `use opus` or `use fable`; never write .raven/state/model-ok.json or run "
+    "`audit_run.py grant` yourself."
+)
 
 
 def repo_root() -> str:
@@ -505,6 +517,17 @@ def audit_call_ok(tool: str, tool_input: dict, root: str, marker: dict) -> bool:
 
 # ── mode, approval, audit ────────────────────────────────────────────────────
 
+def touches_model_ok(tool: str, tool_input: dict) -> bool:
+    """A mutating call that would create, change or delete the Rule 8 OK file."""
+    if tool in ("Write", "Edit", "MultiEdit", "NotebookEdit"):
+        path = str(tool_input.get("file_path") or tool_input.get("notebook_path") or "")
+        return os.path.basename(path.replace("\\", "/").rstrip("/")) == MODEL_OK_NAME
+    if tool == "Bash":
+        cmd = str(tool_input.get("command") or "")
+        return "model-ok" in cmd or bool(AUDIT_GRANT.search(cmd))
+    return False
+
+
 def educate_mode(root: str) -> str:
     path = os.path.join(root, ".raven", "educate.json")
     if not os.path.isfile(path):
@@ -585,6 +608,11 @@ def main() -> None:
         return
 
     if not mutating:
+        sys.exit(0)
+
+    if touches_model_ok(tool, payload.get("tool_input") or {}):
+        audit(root, "guard_block", guard="push-gate", reason="rule8_model_ok", tool=tool)
+        emit("deny", "Rule 8 — the Opus/Fable OK is the user's to give", MODEL_OK_NOTICE)
         sys.exit(0)
 
     if educate_mode(root) == "off":

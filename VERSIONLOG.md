@@ -67,6 +67,14 @@ Minor on 6.1.4. Adds a deep, on-demand audit beside Raven's always-on shallow gu
   always exit 0) says `direct`, `wrapper` (Windows Node without `O_NOFOLLOW`) or
   `missing`; `setup/sr-06-verify.sh` and `raven-setup.ps1` print it as information,
   never an error, and `sr-06` checks the installed skill and engine.
+- Rule 8 OK for Opus and Fable is typed, never clicked: `/raven-audit` offers Sonnet,
+  Opus and Fable; Opus or Fable needs a message that starts with `use opus` /
+  `use fable`. `push-approve.py` records it in `.raven/state/model-ok.json` (one model,
+  10 min); `audit_run.py start` requires a fresh one and uses it up (one OK, one run).
+  `--confirm-opus` is gone. `push-gate.py` denies the model any write to that file and
+  `audit_run.py grant` (the user's own terminal command for hosts without hooks), in
+  every mode. Org caps gain `allow_fable`. Fable estimate: 2x Opus by list price
+  ($8/$40 vs $4/$20 per MTok), not measured.
 - The directory edition skips `security-audit` (it copies `*.md` only and would drop the
   validators and schema) and `/raven-audit` (it runs a script). `skills/MANIFEST.json` paths are written POSIX on every OS.
 - The `raven-plugin-v6.1.4.zip` is not rebuilt in this change.

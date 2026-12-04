@@ -65,6 +65,18 @@ class AuditRunCase(unittest.TestCase):
     def marker(self):
         return json.loads((self.proj / ".raven" / "state" / "audit-run.json").read_text(encoding="utf-8"))
 
+    def ok_file(self):
+        return self.proj / ".raven" / "state" / "model-ok.json"
+
+    def grant(self, model, source="prompt", age=0):
+        """What push-approve.py writes when the user types `use <model>`."""
+        path = self.ok_file()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        data = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {"schema": 1, "grants": {}}
+        now = int(time.time()) - age
+        data["grants"][model] = {"at": now, "expires": now + 600, "source": source}
+        path.write_text(json.dumps(data), encoding="utf-8")
+
 
 class TestSettings(AuditRunCase):
     def test_defaults_and_scope_skip_mirrors_and_docs(self):
@@ -106,7 +118,8 @@ class TestSettings(AuditRunCase):
         code, _, err = self.run_cli("start", "deep", "--budget", "20", "--out", self.out(), "--dry-run")
         self.assertEqual(code, 2)
         self.assertIn("not allowed by org caps", err)
-        code, _, err = self.run_cli("start", "quick", "--model", "opus", "--confirm-opus", "--out", self.out(), "--dry-run")
+        self.grant("opus")
+        code, _, err = self.run_cli("start", "quick", "--model", "opus", "--out", self.out(), "--dry-run")
         self.assertEqual(code, 2)
         self.assertIn("opus is not allowed", err)
         code, _, _ = self.run_cli("start", "quick", "--out", self.out(), "--dry-run")
@@ -117,14 +130,63 @@ class TestSettings(AuditRunCase):
         self.assertEqual(code, 2)
         self.assertIn("cannot fund quick", err)
 
-    def test_opus_needs_explicit_confirmation(self):
-        code, _, err = self.run_cli("start", "quick", "--model", "opus", "--out", self.out(), "--dry-run")
+    def test_opus_and_fable_need_the_users_typed_ok(self):
+        for model in ("opus", "fable"):
+            code, _, err = self.run_cli("start", "quick", "--model", model, "--out", self.out(), "--dry-run")
+            self.assertEqual(code, 2, model)
+            self.assertIn("Rule 8", err)
+            self.assertIn(f"use {model}", err)
+        self.grant("opus")
+        code, out, err = self.run_cli("start", "quick", "--model", "opus", "--out", self.out(), "--dry-run", "--json")
+        self.assertEqual(code, 0, err)
+        s = json.loads(out)["settings"]
+        self.assertEqual(s["model"], "opus")
+        self.assertEqual(s["model_ok"]["source"], "prompt")
+        self.assertTrue(self.ok_file().is_file(), "a dry run must not use up the OK")
+        code, _, err = self.run_cli("start", "quick", "--model", "fable", "--out", self.out(), "--dry-run")
+        self.assertEqual(code, 2, "an Opus OK does not cover Fable")
+
+    def test_sonnet_needs_no_ok(self):
+        code, out, err = self.run_cli("start", "quick", "--model", "sonnet", "--out", self.out(), "--dry-run", "--json")
+        self.assertEqual(code, 0, err)
+        self.assertIsNone(json.loads(out)["settings"]["model_ok"])
+
+    def test_ok_is_used_up_by_one_real_start(self):
+        self.grant("opus")
+        self.grant("fable")
+        code, _, err = self.run_cli("start", "quick", "--model", "fable", "--repo", "--out", self.out(1))
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.marker()["settings"]["model_ok"]["model"], "fable")
+        grants = json.loads(self.ok_file().read_text(encoding="utf-8"))["grants"]
+        self.assertEqual(list(grants), ["opus"])  # the other model's OK is kept
+        self.run_cli("stop")
+        code, _, _ = self.run_cli("start", "quick", "--model", "fable", "--repo", "--out", self.out(2), "--dry-run")
         self.assertEqual(code, 2)
-        self.assertIn("Rule 8", err)
-        code, out, _ = self.run_cli("start", "quick", "--model", "opus", "--confirm-opus",
-                                    "--out", self.out(), "--dry-run", "--json")
+        self.run_cli("start", "quick", "--model", "opus", "--repo", "--out", self.out(3))
+        self.assertFalse(self.ok_file().exists(), "file removed once no OK is left")
+
+    def test_stale_or_forged_ok_is_refused(self):
+        now = time.time()
+        for g in ({"at": now - 700, "expires": now - 100},          # expired
+                  {"at": now - 10, "expires": now + 7 * 86400},     # longer than 10 min
+                  {"at": now + 600, "expires": now + 1000},         # from the future
+                  {"at": "x", "expires": now + 60},
+                  "yes"):
+            with self.subTest(g=g):
+                self.ok_file().parent.mkdir(parents=True, exist_ok=True)
+                self.ok_file().write_text(json.dumps({"schema": 1, "grants": {"opus": g}}), encoding="utf-8")
+                code, _, _ = self.run_cli("start", "quick", "--model", "opus", "--out", self.out(), "--dry-run")
+                self.assertEqual(code, 2)
+
+    def test_grant_command_writes_a_terminal_ok(self):
+        code, out, _ = self.run_cli("grant", "fable")
         self.assertEqual(code, 0)
-        self.assertEqual(json.loads(out)["settings"]["model"], "opus")
+        self.assertIn("fable OK recorded", out)
+        self.assertEqual(self.ar.read_model_ok(self.proj, "fable")["source"], "terminal")
+        self.assertIsNone(self.ar.read_model_ok(self.proj, "opus"))
+        with redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit):
+                self.run_cli("grant", "sonnet")
 
     def test_out_inside_repo_or_used_refused(self):
         code, _, err = self.run_cli("start", "--out", str(self.proj / "audit"), "--dry-run")
@@ -226,6 +288,9 @@ class TestOptions(AuditRunCase):
         self.caps(depths=["quick", "standard"], allow_opus=False, max_budget=30)
         data = self.options()
         self.assertNotIn("Deep", " ".join(self.labels(data, "depth")))
+        self.assertIn("Fable", " ".join(self.labels(data, "model")))
+        self.caps(depths=["quick", "standard"], allow_opus=False, allow_fable=False, max_budget=30)
+        data = self.options()
         self.assertIsNone(self.labels(data, "model"))  # only sonnet left → not asked
         self.assertEqual(data["auto"]["model"], "sonnet")
         for o in next(q for q in data["ask"] if q["key"] == "budget")["options"]:
@@ -240,7 +305,7 @@ class TestOptions(AuditRunCase):
 
     def test_start_rejects_what_options_does_not_offer(self):
         self.caps(depths=["quick", "standard"], allow_opus=False, max_budget=30)
-        for argv in (("deep",), ("standard", "--budget", "31"), ("quick", "--model", "opus", "--confirm-opus"),
+        for argv in (("deep",), ("standard", "--budget", "31"), ("quick", "--model", "opus"), ("quick", "--model", "fable"),
                      ("quick", "--budget", "4")):
             code, _, err = self.run_cli("start", *argv, "--repo", "--out", self.out(), "--dry-run")
             self.assertEqual(code, 2, (argv, err))
@@ -258,6 +323,7 @@ class TestOptions(AuditRunCase):
 
     def test_set_refuses_opus_and_bad_values(self):
         self.assertEqual(self.run_cli("set", "model=opus")[0], 2)
+        self.assertEqual(self.run_cli("set", "model=fable")[0], 2)
         self.assertEqual(self.run_cli("set", "depth=huge")[0], 2)
         self.assertEqual(self.run_cli("set", "budget=2")[0], 2)
         self.assertEqual(self.run_cli("set", "color=red")[0], 2)
@@ -267,7 +333,8 @@ class TestOptions(AuditRunCase):
         cfg = self.proj / ".raven" / "audit.json"
         cfg.parent.mkdir(parents=True, exist_ok=True)
         cfg.write_text(json.dumps({"model": "opus"}), encoding="utf-8")
-        code, _, err = self.run_cli("start", "quick", "--repo", "--confirm-opus", "--out", self.out(), "--dry-run")
+        self.grant("opus")  # even with an OK, a saved default never picks Opus
+        code, _, err = self.run_cli("start", "quick", "--repo", "--out", self.out(), "--dry-run")
         self.assertEqual(code, 2)
         self.assertIn("saved default", err)
 
