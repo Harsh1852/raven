@@ -50,6 +50,11 @@ Minor on 6.1.4. Adds a deep, on-demand audit beside Raven's always-on shallow gu
   critical/high (≤ 10), and appends an open entry to `docs/observations/security_log.md`
   for `/raven-harden`. `ingest --run DIR` does the same by hand. Dashboard label
   `security_audit_run`; PRIVACY.md says where reports live.
+- Diff scope: `--pr [--base B]` (changed vs `origin/<base>`) and `--commit SHA` audit the
+  changed files minus mirrors and docs, plus up to 40 files that import or call them, as
+  a partial run that reuses the latest complete full run's `architecture.md` and
+  `coverage-ledger.json`. `options` offers "This PR" and "Last commit" (file count,
+  cost) only when there is a diff.
 - The directory edition skips `security-audit` (it copies `*.md` only and would drop the
   validators and schema) and `/raven-audit` (it runs a script). `skills/MANIFEST.json` paths are written POSIX on every OS.
 - The `raven-plugin-v6.1.4.zip` is not rebuilt in this change.

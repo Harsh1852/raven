@@ -14,7 +14,7 @@ open-source [`security-audit`](https://github.com/cloudflare/security-audit-skil
 
 ## Flow
 
-1. `/raven-audit [quick|standard|deep] [--repo | --path P...] [--budget N|lean|default|thorough] [--model sonnet|opus] [--out DIR]`
+1. `/raven-audit [quick|standard|deep] [--repo | --path P... | --pr [--base B] | --commit SHA] [--budget N|lean|default|thorough] [--model sonnet|opus] [--out DIR]`
 2. Missing settings: `audit_run.py options …` returns JSON for at most 4 questions (scope,
    depth, budget, model) with only valid choices, a recommended pick and a cost estimate
    each. The model asks them with `AskUserQuestion` (2–4 options each); hosts without it
@@ -60,6 +60,8 @@ Precedence: **options → `.raven/audit.json` → org caps → defaults.**
 | model | `sonnet` | `opus` needs the user's explicit OK in the conversation (`--confirm-opus`, Rule 8); picking it in the question is that OK; it is never a saved default |
 | out | `~/security-audit-skill/<repo>/run-N` | must be a new folder outside the repo |
 | scope | whole repo minus `core/`, `plugin/`, `raven-core/`, `.claude/scripts/`, `directory/`, `docs/`, top-level `*.md` | `--path` (repeatable) for a scoped run; scoped and quick runs are partial |
+| diff scope | — | `--pr` (`git diff --name-only origin/<base>...HEAD`; `--base`, default `origin/HEAD`, else `main`/`master`) or `--commit SHA`: the changed files that still exist, minus the excludes above, plus up to 40 in-scope source files that import a changed module or name a changed file's path. Always partial. `options` offers **This PR** and **Last commit** with file counts and a cost estimate, and hides each when its diff is empty |
+| baseline | — | for a diff run, the latest ingested run that is complete and not partial, if its `architecture.md` and `coverage-ledger.json` still exist; the recon agents get them as prior recon. None yet → recon starts fresh (the briefing says which) |
 
 `.raven/audit.json` may set `depth`, `budget`, `model` (sonnet only) and `out_base`; write it with
 `audit_run.py set depth=quick budget=lean` (`--unset key` removes one). Org caps live in the

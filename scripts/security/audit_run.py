@@ -5,8 +5,12 @@ audit_run.py — run engine for /raven-audit (Cloudflare security-audit skill, v
 Stdlib only. Resolves the settings of one full audit, writes the audit-run
 marker the gates recognise, and prints the Educate briefing.
 
-  start [quick|standard|deep] [--repo | --path P...] [--budget N|lean|default|thorough]
-        [--model sonnet|opus] [--confirm-opus] [--out DIR] [--dry-run] [--json]
+  start [quick|standard|deep] [--repo | --path P... | --pr [--base B] | --commit SHA]
+        [--budget N|lean|default|thorough] [--model sonnet|opus] [--confirm-opus]
+        [--out DIR] [--dry-run] [--json]
+                            --pr / --commit: the changed files (minus mirrors and
+                            docs) plus files that import or call them; partial;
+                            reuses the latest complete full run's recon
   options [same settings]   JSON: the questions still to ask (valid choices only)
   set key=value… [--unset K] save project defaults in .raven/audit.json
   status | last [--json]    the active run / counts from the latest run folder
@@ -173,6 +177,107 @@ def default_scope(root: Path, excludes=DEFAULT_EXCLUDES) -> list:
     return keep
 
 
+# ── diff scope (--pr / --commit) ─────────────────────────────────────────────
+
+SOURCE_EXT = {".py", ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".go", ".rb", ".java", ".kt",
+              ".rs", ".php", ".sh", ".bash", ".ps1", ".cs", ".swift", ".c", ".h", ".cc", ".cpp",
+              ".scala", ".lua", ".pl"}
+MAX_IMPORTERS = 40
+MAX_SCAN_BYTES = 512 * 1024
+_IMPORT_LINE = re.compile(r"\b(import|from|require|include|source|load|use|using)\b")
+
+
+def _git(root: Path, *argv) -> list | None:
+    try:
+        out = subprocess.run(["git", "-C", str(root), *argv], capture_output=True, text=True, timeout=20)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return out.stdout.splitlines() if out.returncode == 0 else None
+
+
+def _excluded(f: str, excludes=DEFAULT_EXCLUDES) -> bool:
+    return any(f.startswith(e) for e in excludes) or ("/" not in f and f.lower().endswith(".md"))
+
+
+def default_base(root: Path) -> str:
+    head = _git(root, "symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD")
+    if head and head[0].startswith("origin/"):
+        return head[0][len("origin/"):]
+    for b in ("main", "master"):
+        if _git(root, "rev-parse", "--verify", "--quiet", f"refs/remotes/origin/{b}"):
+            return b
+    return "main"
+
+
+def diff_scope(root: Path, kind: str, base: str | None = None, sha: str | None = None) -> tuple:
+    """(changed files that still exist, minus mirrors/docs; a ref label). Raise SettingsError."""
+    if kind == "pr":
+        base = base or default_base(root)
+        if not re.fullmatch(r"[A-Za-z0-9._/-]+", base) or base.startswith("-"):
+            raise SettingsError(f"--base {base!r} is not a branch name")
+        if not _git(root, "rev-parse", "--verify", "--quiet", f"refs/remotes/origin/{base}"):
+            raise SettingsError(f"no origin/{base} here: `git fetch origin {base}` or pass --base")
+        files = _git(root, "diff", "--name-only", f"origin/{base}...HEAD")
+        ref = f"origin/{base}...HEAD"
+    else:
+        sha = sha or "HEAD"
+        if not re.fullmatch(r"[A-Za-z0-9._/~^-]+", sha) or sha.startswith("-"):
+            raise SettingsError(f"--commit {sha!r} is not a commit")
+        full = _git(root, "rev-parse", "--verify", "--quiet", f"{sha}^{{commit}}")
+        if not full:
+            raise SettingsError(f"--commit {sha!r} is not a commit in this repo")
+        files = _git(root, "diff-tree", "--no-commit-id", "--name-only", "-r", "--root", full[0])
+        ref = full[0][:12]
+    if files is None:
+        raise SettingsError(f"git diff failed for {ref}")
+    keep = sorted({f for f in files if f and not _excluded(f) and (root / f).is_file()})
+    return keep, ref
+
+
+def importers(root: Path, changed: list, candidates: list) -> list:
+    """In-scope source files that import a changed module or call a changed file by path."""
+    stems, paths = set(), set()
+    for f in changed:
+        p = Path(f)
+        if p.suffix.lower() not in SOURCE_EXT:
+            continue
+        stem = p.parent.name if p.stem in ("__init__", "index", "mod", "main") else p.stem
+        if len(stem) >= 3:
+            stems.add(stem)
+        paths.add(f)
+    if not stems and not paths:
+        return []
+    word = re.compile(r"(?<![A-Za-z0-9_])(" + "|".join(sorted(map(re.escape, stems))) + r")(?![A-Za-z0-9_])") if stems else None
+    out, done = [], set(changed)
+    for f in candidates:
+        if f in done or Path(f).suffix.lower() not in SOURCE_EXT:
+            continue
+        fp = root / f
+        try:
+            if fp.stat().st_size > MAX_SCAN_BYTES:
+                continue
+            text = fp.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        hit = any(p in text for p in paths) or (word is not None and any(
+            _IMPORT_LINE.search(line) and word.search(line) for line in text.splitlines()))
+        if hit:
+            out.append(f)
+            if len(out) >= MAX_IMPORTERS:
+                break
+    return sorted(out)
+
+
+def latest_baseline(root: Path) -> str | None:
+    """The latest ingested complete, non-partial run that still has its recon files."""
+    for d in reversed(_ingested(root)):
+        if d.get("partial") is False and d.get("run_status") in ("complete", "completed"):
+            run = Path(str(d.get("run_dir", "")))
+            if (run / "architecture.md").is_file() and (run / "coverage-ledger.json").is_file():
+                return str(run)
+    return None
+
+
 def resolve(args, root: Path) -> dict:
     """Merge options → project config → org caps → defaults. Raise SettingsError."""
     cfg, caps = project_cfg(root), org_caps(root)
@@ -239,9 +344,27 @@ def resolve(args, root: Path) -> dict:
     check_run_dir(run_dir, root)
 
     paths = getattr(args, "path", None) or []
-    if paths and getattr(args, "repo", False):
-        raise SettingsError("--repo and --path are different scopes; pick one")
-    if paths:
+    pr, commit, base = getattr(args, "pr", False), getattr(args, "commit", None), getattr(args, "base", None)
+    given = [n for n, v in (("--repo", getattr(args, "repo", False)), ("--path", paths),
+                            ("--pr", pr), ("--commit", commit)) if v]
+    if len(given) > 1:
+        raise SettingsError(f"{' and '.join(given)} are different scopes; pick one")
+    if base and not pr:
+        raise SettingsError("--base only applies to --pr")
+    diff, baseline = None, None
+    if pr or commit:
+        src["scope"] = "option"
+        kind = "pr" if pr else "commit"
+        changed, ref = diff_scope(root, kind, base=base, sha=commit)
+        if not changed:
+            raise SettingsError(f"no auditable changed files in {ref} (mirrors, docs and deleted files are skipped)")
+        extra = importers(root, changed, _scope_files(root))
+        scope, scope_kind = changed + extra, kind
+        baseline = latest_baseline(root)
+        diff = {"ref": ref, "base": (base or default_base(root)) if pr else None,
+                "changed": len(changed), "importers": len(extra),
+                "importers_capped": len(extra) >= MAX_IMPORTERS}
+    elif paths:
         src["scope"] = "option"
         scope = []
         for p in paths:
@@ -261,6 +384,7 @@ def resolve(args, root: Path) -> dict:
         "scope_kind": scope_kind, "scope_paths": scope,
         "excluded_paths": list(DEFAULT_EXCLUDES) if scope_kind == "repo" else [],
         "partial": scope_kind != "repo" or depth == "quick",
+        "diff": diff, "baseline": baseline, "base": (diff or {}).get("ref"),
         "sources": src, "org_caps": {k: v for k, v in caps.items() if k != "_source"},
         "org_caps_source": caps.get("_source"),
     }
@@ -343,10 +467,17 @@ def briefing(settings: dict, root: Path, started: bool, marker: dict | None = No
         f"- WHAT: full security audit of {repo_name(root)} with the vendored Cloudflare "
         f"security-audit skill ({skill_commit() or 'unpinned'}, MIT). depth={settings['depth']}, "
         f"model={settings['model']}, budget={settings['budget']} agents.",
-        f"- SCOPE ({settings['scope_kind']}): {shown or '—'}"
+        f"- SCOPE ({settings['scope_kind']}"
+        + (f" {settings['diff']['ref']}: {settings['diff']['changed']} changed + "
+           f"{settings['diff']['importers']} importing"
+           + (" (capped)" if settings['diff'].get('importers_capped') else "") if settings.get("diff") else "")
+        + f"): {shown or '—'}"
         + (" · partial coverage" if settings["partial"] else ""),
         f"- COST: ≈ ${est['usd_low']}–{est['usd_high']}, ≈ {est['minutes_low']}–{est['minutes_high']} min "
         f"({est['basis']}).",
+        *([f"- BASELINE: reuses architecture.md and coverage-ledger.json from {settings['baseline']} "
+            "(the latest complete full run) as prior recon."] if settings.get("baseline") else
+          ["- BASELINE: no complete full run ingested yet; recon starts fresh."] if settings.get("diff") else []),
         "- HOW: six phases (recon → hunting → validation → findings.json → re-verify → reports). "
         "Source is read only; code is never edited. Target code runs only in an OS sandbox; "
         "without one the run is source-only and execution-dependent claims become needs_validation.",
@@ -468,7 +599,8 @@ def cmd_start(args) -> int:
             "repo": repo_name(root), "target": str(root), "run_dir": str(run_dir),
             "skill_dir": str(SKILL_DIR), "skill_commit": skill_commit(),
             "settings": {k: settings[k] for k in ("depth", "budget", "model", "scope_kind",
-                                                  "scope_paths", "excluded_paths", "partial")},
+                                                  "scope_paths", "excluded_paths", "partial",
+                                                  "diff", "baseline", "base")},
             "sources": settings["sources"], "estimate": estimate(settings),
             "started_at": int(now), "expires_at": int(now + MARKER_TTL_SEC),
         }
@@ -501,14 +633,7 @@ def _scope_files(root: Path, excludes=DEFAULT_EXCLUDES) -> list:
         files = out.stdout.splitlines() if out.returncode == 0 else []
     except (OSError, subprocess.SubprocessError):
         files = []
-    keep = []
-    for f in files:
-        if any(f.startswith(e) for e in excludes):
-            continue
-        if "/" not in f and f.lower().endswith(".md"):
-            continue
-        keep.append(f)
-    return keep
+    return [f for f in files if not _excluded(f, excludes)]
 
 
 def _usd(depth: str, budget: int, model: str) -> str:
@@ -530,14 +655,20 @@ def build_options(args, root: Path) -> dict:
     cap = caps.get("max_budget") if isinstance(caps.get("max_budget"), int) else None
     depths, models = allowed_depths(caps), allowed_models(caps)
     files = _scope_files(root)
+    diff_files = None
+    if getattr(args, "pr", False) or getattr(args, "commit", None):
+        diff_files, _ = diff_scope(root, "pr" if args.pr else "commit", base=getattr(args, "base", None),
+                                   sha=getattr(args, "commit", None))
+        diff_files += importers(root, diff_files, files)
     given = {
-        "scope": bool(getattr(args, "path", None) or getattr(args, "repo", False)),
+        "scope": bool(getattr(args, "path", None) or getattr(args, "repo", False) or diff_files is not None),
         "depth": getattr(args, "depth", None) or cfg.get("depth"),
         "budget": getattr(args, "budget", None) or cfg.get("budget"),
         "model": getattr(args, "model", None) or cfg.get("model"),
     }
     model = given["model"] if given["model"] in models else "sonnet"
-    rec_depth = "quick" if len(files) <= SMALL_TARGET_FILES else DEFAULT_DEPTH
+    target_n = len(diff_files) if diff_files is not None else len(files)
+    rec_depth = "quick" if target_n <= SMALL_TARGET_FILES else DEFAULT_DEPTH
     if rec_depth not in depths and depths:
         rec_depth = depths[0]
     depth = given["depth"] if given["depth"] in depths else rec_depth
@@ -551,9 +682,28 @@ def build_options(args, root: Path) -> dict:
         top = sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))[:2]
         opts = [_opt("Whole repo", f"{len(files)} tracked files, minus mirrors and docs. Full coverage claim.",
                      ["--repo"], recommended=True)]
+        baseline = latest_baseline(root)
+        reuse = "reuses the last full run's recon" if baseline else "no full run yet, so recon starts fresh"
+        for label, kind, extra_args, what in (("This PR", "pr", ["--pr"], "changed on this branch vs origin/{base}"),
+                                              ("Last commit", "commit", ["--commit", "HEAD"], "changed in {ref}")):
+            try:
+                changed, ref = diff_scope(root, kind)
+            except SettingsError:
+                continue
+            if not changed:
+                continue  # no diff: hidden
+            imp = importers(root, changed, files)
+            n = len(changed) + len(imp)
+            d = "quick" if n <= SMALL_TARGET_FILES else DEFAULT_DEPTH
+            d = d if d in depths else (depths[0] if depths else d)
+            b = preset_budget(d, "default", cap) if depths else 0
+            opts.append(_opt(label, f"{len(changed)} files {what.format(base=default_base(root), ref=ref)} + "
+                             f"{len(imp)} that import them. Partial; {reuse}. {_usd(d, b, model)} at {d}.",
+                             extra_args))
         for folder, n in top:
             opts.append(_opt(f"Folder {folder}", f"{n} files under {folder} only. Partial coverage. "
                              "Type another folder with Other.", ["--path", folder.rstrip("/")]))
+        opts = opts[:4]  # AskUserQuestion takes 2–4 options
         if len(opts) >= 2:
             ask.append({"key": "scope", "header": "Scope", "multiSelect": False,
                         "question": f"Which part of {repo_name(root)} should the security audit cover?",
@@ -621,10 +771,12 @@ def build_options(args, root: Path) -> dict:
         start_args += {"scope": ["--repo"], "depth": [val], "budget": ["--budget", val],
                        "model": ["--model", val]}[key]
     return {"ask": ask[:4], "auto": auto, "notes": notes, "start_args": start_args,
-            "files_in_repo_scope": len(files), "org_caps": {k: v for k, v in caps.items() if k != "_source"},
+            "files_in_repo_scope": len(files),
+            "files_in_diff_scope": len(diff_files) if diff_files is not None else None, "org_caps": {k: v for k, v in caps.items() if k != "_source"},
             "how": "Ask each question as given (AskUserQuestion: header, question, options). Append the "
                    "chosen option's args to start_args and to the user's own arguments, then run "
-                   "`start <args> --dry-run`. An `Other` answer to scope is a folder: --path <it>."}
+                   "`start <args> --dry-run`. An `Other` answer to scope is a folder: --path <it>. "
+                   "This PR / Last commit are partial runs on the diff plus its importers."}
 
 
 def cmd_options(args) -> int:
@@ -800,7 +952,9 @@ def build_row(root: Path, run_dir: Path, marker: dict | None, abandoned: bool) -
             "depth": settings.get("depth") or meta.get("profile"), "budget": settings.get("budget") or meta.get("budget"),
             "model": settings.get("model"), "scope_kind": settings.get("scope_kind"),
             "scope_count": len(settings.get("scope_paths") or meta.get("scope_paths") or []),
-            "base": settings.get("base"), "sources": (marker or {}).get("sources"),
+            "base": settings.get("base"), "diff": settings.get("diff"),
+            "baseline": _home_rel(Path(settings["baseline"])) if settings.get("baseline") else None,
+            "sources": (marker or {}).get("sources"),
         },
         "partial": bool(settings.get("partial", True)) or s["run_status"] != "complete",
         "run_status": s["run_status"] or "unknown", "incomplete_reason": s["incomplete_reason"],
@@ -897,7 +1051,8 @@ def ingest(root: Path, run_dir: Path, marker: dict | None, abandoned: bool = Fal
     row_alerts = alert(root, row, highs) if highs else 0
     append_observation(root, row, highs)
     done = _ingested(root)
-    done.append({"run_dir": str(run_dir.resolve()), "ts": int(time.time())})
+    done.append({"run_dir": str(run_dir.resolve()), "ts": int(time.time()),
+                 "partial": row["partial"], "run_status": row["run_status"]})
     p = root / INGESTED_REL
     p.parent.mkdir(parents=True, exist_ok=True)
     p.write_text(json.dumps(done[-200:], indent=1) + "\n", encoding="utf-8")
@@ -961,6 +1116,9 @@ def _settings_args(sp) -> None:
     sp.add_argument("depth", nargs="?", choices=DEPTHS)
     sp.add_argument("--repo", action="store_true", help="whole repo minus mirrors and docs")
     sp.add_argument("--path", action="append", help="scope path inside the repo (repeatable)")
+    sp.add_argument("--pr", action="store_true", help="files changed vs origin/<base> plus their importers (partial)")
+    sp.add_argument("--commit", metavar="SHA", help="files changed in one commit plus their importers (partial)")
+    sp.add_argument("--base", help="base branch for --pr (default: origin/HEAD, else main/master)")
     sp.add_argument("--budget", type=_budget_arg, help="max agent invocations, or lean|default|thorough")
     sp.add_argument("--model", choices=MODELS)
     sp.add_argument("--confirm-opus", action="store_true", help="the user explicitly OK'd opus this turn")

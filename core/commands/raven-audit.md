@@ -1,7 +1,7 @@
 ---
 name: raven-audit
 description: Full security audit of this repo with the vendored Cloudflare security-audit skill (six phases, many agents, billed). Use only when the user explicitly asks for a full audit or pen test.
-argument-hint: "[quick|standard|deep] [--repo | --path P...] [--budget N|lean|default|thorough] [--model sonnet|opus] [--out DIR]"
+argument-hint: "[quick|standard|deep] [--repo | --path P... | --pr [--base B] | --commit SHA] [--budget N|lean|default|thorough] [--model sonnet|opus] [--out DIR]"
 ---
 
 # /raven-audit
@@ -52,6 +52,10 @@ Other subcommands: `RUN status` (active run), `RUN last` (counts from the latest
    - Profile: `marker.settings.depth` · Budget: `marker.settings.budget` agent invocations (strict)
    - Scope: `marker.settings.scope_paths`; everything else, including
      `marker.settings.excluded_paths`, is `out_of_scope`. A `partial: true` run says so.
+   - Diff runs (`marker.settings.diff` set: `--pr` / `--commit`): the scope is the changed
+     files plus the files that import or call them. If `marker.settings.baseline` is set,
+     give the reconnaissance agents its `architecture.md` and `coverage-ledger.json` as
+     prior recon (read-only, outside the run folder); still write this run's own copies.
    - Model: launch every delegated agent with `model: marker.settings.model`.
 
 6. **During the run:**

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""audit_run.py — settings precedence, org caps, marker lifecycle, ingest, validator wrapper."""
+"""audit_run.py — settings precedence, org caps, marker lifecycle, ingest, diff scope, validator wrapper."""
 from __future__ import annotations
 
 import io
@@ -432,6 +432,154 @@ class TestIngest(AuditRunCase):
         with self.patch:
             self.assertEqual(self.run_cli("ingest", "--pending"), (0, "", ""))
         self.assertEqual(len(self.rows()), 2)
+
+
+class TestDiffScope(AuditRunCase):
+    """--pr / --commit / --base on a fixture repo with an origin/main ref."""
+
+    GIT_ENV = {"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.invalid",
+               "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.invalid"}
+
+    def git(self, *argv):
+        env = {**os.environ, **self.GIT_ENV}
+        return subprocess.run(["git", "-C", str(self.proj), "-c", "commit.gpgsign=false", *argv],
+                              check=True, capture_output=True, text=True, env=env).stdout.strip()
+
+    def write(self, rel, text):
+        f = self.proj / rel
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text(text, encoding="utf-8")
+
+    def setUp(self):
+        super().setUp()
+        self.write("src/auth.py", "def check(token):\n    return token == 'x'\n")
+        self.write("src/views.py", "from auth import check\n\ndef view(t):\n    return check(t)\n")
+        self.write("src/unrelated.py", "print('auth is a word here, not an import')\n")
+        self.write("tools/run.sh", "python3 src/util.py\n")
+        self.write("src/util.py", "x = 0\n")
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "base")
+        self.git("branch", "-M", "main")
+        self.git("update-ref", "refs/remotes/origin/main", "HEAD")
+        self.git("checkout", "-q", "-b", "feature")
+        self.write("src/auth.py", "def check(token):\n    return token in ('x', 'y')\n")
+        self.write("src/util.py", "x = 1\n")
+        self.write("docs/a.md", "# changed doc\n")
+        self.write("core/copy.py", "x = 3\n")  # mirror
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "feature work")
+        self.write("main.py", "x = 9\n")
+        self.git("rm", "-q", "src/unrelated.py")
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "last")
+
+    def settings(self, *argv):
+        code, out, err = self.run_cli("start", *argv, "--out", self.out(), "--dry-run", "--json")
+        self.assertEqual(code, 0, err)
+        return json.loads(out)["settings"]
+
+    def test_pr_scope_is_diff_plus_importers_minus_mirrors_and_docs(self):
+        s = self.settings("--pr")
+        self.assertEqual(s["scope_kind"], "pr")
+        self.assertTrue(s["partial"])
+        self.assertEqual(s["diff"]["ref"], "origin/main...HEAD")
+        self.assertEqual(s["diff"]["base"], "main")
+        # changed: auth.py, util.py, main.py (unrelated.py deleted; docs + core skipped)
+        self.assertEqual(s["diff"]["changed"], 3)
+        self.assertIn("src/views.py", s["scope_paths"])   # imports auth
+        self.assertIn("tools/run.sh", s["scope_paths"])   # calls src/util.py by path
+        for skipped in ("docs/a.md", "core/copy.py", "src/unrelated.py"):
+            self.assertNotIn(skipped, s["scope_paths"])
+        self.assertEqual(s["diff"]["importers"], 2)
+        self.assertIsNone(s["baseline"])
+
+    def test_commit_scope_is_that_commit_only(self):
+        s = self.settings("--commit", "HEAD")
+        self.assertEqual(s["scope_kind"], "commit")
+        self.assertEqual(s["scope_paths"], ["main.py"])
+        self.assertEqual(s["diff"]["ref"], self.git("rev-parse", "HEAD")[:12])
+        s = self.settings("--commit", "HEAD~1")
+        self.assertIn("src/auth.py", s["scope_paths"])
+        self.assertIn("src/views.py", s["scope_paths"])
+
+    def test_scope_errors(self):
+        for argv, msg in ((["--pr", "--path", "src"], "different scopes"),
+                          (["--pr", "--commit", "HEAD"], "different scopes"),
+                          (["--base", "main"], "only applies to --pr"),
+                          (["--pr", "--base", "nope"], "no origin/nope"),
+                          (["--pr", "--base", "a..b;x"], "not a branch name"),
+                          (["--commit", "deadbeef00"], "not a commit"),
+                          (["--commit", "HEAD;rm"], "not a commit")):
+            code, _, err = self.run_cli("start", *argv, "--out", self.out(), "--dry-run")
+            self.assertEqual(code, 2, argv)
+            self.assertIn(msg, err, argv)
+
+    def test_no_diff_is_refused(self):
+        self.git("update-ref", "refs/remotes/origin/main", "HEAD")
+        code, _, err = self.run_cli("start", "--pr", "--out", self.out(), "--dry-run")
+        self.assertEqual(code, 2)
+        self.assertIn("no auditable changed files", err)
+
+    def test_options_offer_this_pr_and_last_commit_with_counts(self):
+        d = json.loads(self.run_cli("options")[1])
+        scope = next(q for q in d["ask"] if q["key"] == "scope")
+        by = {o["label"]: o for o in scope["options"]}
+        self.assertLessEqual(len(scope["options"]), 4)
+        self.assertEqual(by["This PR"]["args"], ["--pr"])
+        self.assertEqual(by["Last commit"]["args"], ["--commit", "HEAD"])
+        self.assertRegex(by["This PR"]["description"], r"^3 files .* \+ 2 that import them\. .*≈ \$")
+        self.assertRegex(by["Last commit"]["description"], r"^1 files ")
+        # chosen args start cleanly
+        code, _, err = self.run_cli("start", *d["start_args"], *by["This PR"]["args"],
+                                    "--out", self.out(), "--dry-run")
+        self.assertEqual(code, 0, err)
+
+    def test_options_hide_empty_diffs(self):
+        self.write("docs/b.md", "# only docs\n")
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "docs only")
+        self.git("update-ref", "refs/remotes/origin/main", "HEAD")
+        d = json.loads(self.run_cli("options")[1])
+        labels = [o["label"] for q in d["ask"] if q["key"] == "scope" for o in q["options"]]
+        self.assertNotIn("This PR", labels)
+        self.assertNotIn("Last commit", labels)
+
+    def test_options_with_pr_given_ask_no_scope(self):
+        d = json.loads(self.run_cli("options", "--pr")[1])
+        self.assertNotIn("scope", [q["key"] for q in d["ask"]])
+        self.assertEqual(d["files_in_diff_scope"], 5)
+        depth = next(q for q in d["ask"] if q["key"] == "depth")
+        self.assertTrue(depth["options"][0]["label"].startswith("Quick"))  # small diff → quick
+
+    def test_baseline_is_latest_complete_full_run(self):
+        full = self.out_base / "full-1"
+        full.mkdir(parents=True)
+        (full / "architecture.md").write_text("# arch\n", encoding="utf-8")
+        (full / "coverage-ledger.json").write_text("{}", encoding="utf-8")
+        part = self.out_base / "part-2"
+        part.mkdir()
+        (part / "architecture.md").write_text("# arch\n", encoding="utf-8")
+        (part / "coverage-ledger.json").write_text("{}", encoding="utf-8")
+        state = self.proj / ".raven" / "state"
+        state.mkdir(parents=True, exist_ok=True)
+        (state / "audit-ingested.json").write_text(json.dumps([
+            {"run_dir": str(full), "partial": False, "run_status": "complete"},
+            {"run_dir": str(part), "partial": True, "run_status": "complete"}]), encoding="utf-8")
+        s = self.settings("--pr")
+        self.assertEqual(Path(s["baseline"]), full)
+        code, out, _ = self.run_cli("start", "--pr", "--out", self.out(), "--dry-run")
+        self.assertIn("- BASELINE: reuses architecture.md and coverage-ledger.json from", out)
+        # start --json records it in the marker
+        self.run_cli("start", "quick", "--pr", "--out", self.out(), "--json")
+        m = self.marker()["settings"]
+        self.assertEqual(Path(m["baseline"]), full)
+        self.assertEqual(m["diff"]["changed"], 3)
+        self.assertTrue(m["partial"])
+
+    def test_briefing_says_when_recon_starts_fresh(self):
+        _, out, _ = self.run_cli("start", "--pr", "--out", self.out(), "--dry-run")
+        self.assertIn("SCOPE (pr origin/main...HEAD: 3 changed + 2 importing)", out)
+        self.assertIn("recon starts fresh", out)
 
 
 class TestRouteGate(AuditRunCase):
