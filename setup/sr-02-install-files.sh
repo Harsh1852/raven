@@ -40,6 +40,9 @@ cp "$SR_REPO_DIR/raven-core/"*.py             "$PROJECT_DIR/.claude/scripts/" 2>
 cp "$SR_REPO_DIR/core/scripts/"*.py           "$PROJECT_DIR/.claude/scripts/" 2>/dev/null || true
 cp "$SR_REPO_DIR/core/scripts/"*.sh           "$PROJECT_DIR/.claude/scripts/" 2>/dev/null || true
 cp "$SR_REPO_DIR/setup/sr-detect-workmode.py" "$PROJECT_DIR/.claude/scripts/" 2>/dev/null || true
+# /raven-audit engine keeps its scripts/security/ layout: it finds .claude/skills/security-audit
+mkdir -p "$PROJECT_DIR/.claude/scripts/security"
+cp "$SR_REPO_DIR/scripts/security/audit_run.py" "$PROJECT_DIR/.claude/scripts/security/" 2>/dev/null || true
 chmod +x "$PROJECT_DIR/.claude/scripts/"*.py 2>/dev/null || true
 chmod +x "$PROJECT_DIR/.claude/scripts/"*.sh 2>/dev/null || true
 
@@ -60,6 +63,10 @@ for skill_dir in "$SR_REPO_DIR/core/skills"/*/; do
         if [ -d "$skill_dir/rules" ]; then
             mkdir -p "$PROJECT_DIR/.claude/skills/$skill_name/rules"
             cp "$skill_dir/rules/"*.md "$PROJECT_DIR/.claude/skills/$skill_name/rules/" 2>/dev/null || true
+        fi
+        # Vendored skills (UPSTREAM.json) ship whole: validators, schema, LICENSE
+        if [ -f "$skill_dir/UPSTREAM.json" ]; then
+            cp -R "$skill_dir/." "$PROJECT_DIR/.claude/skills/$skill_name/"
         fi
         ((SKILLS_INSTALLED++)) || true
     fi

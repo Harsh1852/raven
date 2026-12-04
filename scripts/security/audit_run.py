@@ -67,7 +67,7 @@ SMALL_TARGET_FILES = 15  # at or below: recommend quick
 DEFAULT_MODEL = "sonnet"
 # Mirrors and docs: copies of the engine, generated editions and prose.
 DEFAULT_EXCLUDES = (
-    "core/", "plugin/", "raven-core/", ".claude/scripts/", "directory/", "docs/",
+    "core/", "plugin/", "raven-core/", ".claude/scripts/", ".claude/skills/", "directory/", "docs/",
     ".git/", ".raven/", "node_modules/",
 )
 ORG_PATHS = (
@@ -995,8 +995,11 @@ def _confirmed_high(run_dir: Path) -> list:
 
 def alert(root: Path, row: dict, highs: list) -> int:
     """emit-violation + notify (incident) per confirmed critical/high. Never raises."""
-    emit = RAVEN_HOME / "scripts" / "guards" / "emit-violation.py"
-    notify = RAVEN_HOME / "scripts" / "ops" / "notify.py"
+    # repo / plugin layout first, then the flat layout the installers write (.claude/scripts/)
+    emit = next((p for p in (RAVEN_HOME / "scripts" / "guards" / "emit-violation.py",
+                             RAVEN_HOME / "scripts" / "emit-violation.py") if p.is_file()), None)
+    notify = next((p for p in (RAVEN_HOME / "scripts" / "ops" / "notify.py",
+                               RAVEN_HOME / "scripts" / "notify.py") if p.is_file()), None)
     sent = 0
     batch = highs[:MAX_ALERTS]
     rest = len(highs) - len(batch)
@@ -1004,12 +1007,11 @@ def alert(root: Path, row: dict, highs: list) -> int:
         detail = (f"security-audit run {row['run_id']}: confirmed {h['severity']} finding {i}/{len(highs)}"
                   + (f" (+{rest} more in the report)" if rest and i == len(batch) else "")
                   + f"; report {row['run_dir']}/REPORT.md")
-        for cmd in ([sys.executable, str(emit), "--type", "security_audit_finding", "--severity", "P1",
-                     "--detail", detail],
-                    [sys.executable, str(notify), "--event=incident", f"--detail={detail}",
-                     f"--project={root.name}"]):
-            if not Path(cmd[1]).is_file():
+        for script, extra in ((emit, ["--type", "security_audit_finding", "--severity", "P1", "--detail", detail]),
+                              (notify, ["--event=incident", f"--detail={detail}", f"--project={root.name}"])):
+            if script is None:
                 continue
+            cmd = [sys.executable, str(script), *extra]
             try:
                 subprocess.run(cmd, cwd=str(root), capture_output=True, timeout=30)
                 sent += 1

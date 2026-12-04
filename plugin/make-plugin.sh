@@ -34,7 +34,7 @@ cp "$REPO_DIR/core/commands/"*.md "$TMP_DIR/commands/" 2>/dev/null || true
 COMMAND_COUNT="$(find "$TMP_DIR/commands" -name '*.md' | wc -l | tr -d ' ')"
 
 mkdir -p "$TMP_DIR/scripts"
-for sub in session routing memory guards ops dashboard; do
+for sub in session routing memory guards ops dashboard security; do
   if [[ -d "$REPO_DIR/scripts/$sub" ]]; then
     cp -R "$REPO_DIR/scripts/$sub" "$TMP_DIR/scripts/$sub"
   fi

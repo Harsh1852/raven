@@ -55,6 +55,14 @@ Minor on 6.1.4. Adds a deep, on-demand audit beside Raven's always-on shallow gu
   a partial run that reuses the latest complete full run's `architecture.md` and
   `coverage-ledger.json`. `options` offers "This PR" and "Last commit" (file count,
   cost) only when there is a diff.
+- Core edition: `core/skills/security-audit/` (pinned like the canonical copy; the pin
+  check also requires the two `UPSTREAM.json` files to match). The three installers
+  (`setup/sr-02-install-files.sh`, `install.sh`, `install-enterprise.sh`) copy a vendored
+  skill whole instead of only its `.md` files, and install the engine at
+  `<.claude>/scripts/security/audit_run.py`; `make-plugin.sh` packs `scripts/security/`.
+  Before this, installer and zip installs got `/raven-audit` with nothing behind it.
+  Alerts find `emit-violation.py` / `notify.py` in the flat installed layout too, and
+  `.claude/skills/` is out of the default audit scope. Installer comments: 36 skills.
 - The directory edition skips `security-audit` (it copies `*.md` only and would drop the
   validators and schema) and `/raven-audit` (it runs a script). `skills/MANIFEST.json` paths are written POSIX on every OS.
 - The `raven-plugin-v6.1.4.zip` is not rebuilt in this change.

@@ -79,8 +79,10 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Vendored copies match UPSTREAM.json pins (security-audit)
+      - name: Vendored copies match UPSTREAM.json pins (security-audit + core copy)
         run: python3 scripts/ops/check-vendor-pins.py
       - name: Vendor pin tests
         run: python3 -m unittest tests.test_vendor_pins -v
+      - name: Core edition installs /raven-audit whole (installer + engine layout)
+        run: python3 -m unittest tests.test_audit_install -v
 

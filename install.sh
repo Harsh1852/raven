@@ -4,7 +4,7 @@
 #
 # What this does (one command, done forever):
 #   1. Downloads Raven to ~/.raven/
-#   2. Wires ALL 35 skills + 10 agents into Claude Code globally (~/.claude/)
+#   2. Wires ALL 36 skills + 10 agents into Claude Code globally (~/.claude/)
 #   3. Registers the MCP server globally
 #   4. Makes raven-setup available as a command
 #
@@ -59,7 +59,7 @@ echo -e "${B}Installing into Claude Code (~/.claude/)...${N}"
 
 mkdir -p "$CLAUDE_DIR"/{skills,agents,commands,scripts}
 
-# ── All 35 skills ──
+# ── All 36 skills ──
 SKILLS_INSTALLED=0
 for skill_dir in "$RAVEN_DIR/core/skills"/*/; do
     skill_name=$(basename "$skill_dir")
@@ -71,6 +71,10 @@ for skill_dir in "$RAVEN_DIR/core/skills"/*/; do
         if [ -d "$skill_dir/rules" ]; then
             mkdir -p "$CLAUDE_DIR/skills/$skill_name/rules"
             cp "$skill_dir/rules/"*.md "$CLAUDE_DIR/skills/$skill_name/rules/" 2>/dev/null || true
+        fi
+        # Vendored skills (UPSTREAM.json) ship whole: validators, schema, LICENSE
+        if [ -f "$skill_dir/UPSTREAM.json" ]; then
+            cp -R "$skill_dir/." "$CLAUDE_DIR/skills/$skill_name/"
         fi
         ((SKILLS_INSTALLED++)) || true
     fi
@@ -106,6 +110,9 @@ for py in "$RAVEN_DIR/core/scripts/"*.py; do
     cp "$py" "$CLAUDE_DIR/scripts/"
     chmod +x "$CLAUDE_DIR/scripts/$(basename $py)"
 done
+# /raven-audit engine keeps its scripts/security/ layout: it finds ~/.claude/skills/security-audit
+mkdir -p "$CLAUDE_DIR/scripts/security"
+cp "$RAVEN_DIR/scripts/security/audit_run.py" "$CLAUDE_DIR/scripts/security/" 2>/dev/null || true
 # Also copy detection script — used by raven-debug
 cp "$RAVEN_DIR/setup/sr-detect-workmode.py" "$CLAUDE_DIR/scripts/" 2>/dev/null || true
 # Copy config files (model-pricing.json etc.)
@@ -199,7 +206,7 @@ echo -e "${G}  ✅ Raven installed globally${N}"
 echo -e "${W}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${N}"
 echo ""
 echo -e "  ${W}What's now available in every Claude Code session:${N}"
-echo -e "  • 35 skills (Andie, all 23 specialists, raven-core…)"
+echo -e "  • 36 skills (Andie, all 23 specialists, raven-core…)"
 echo -e "  • 10 guard agents (always on)"
 echo -e "  • All commands (/raven-debug, /raven-review…)"
 echo -e "  • MCP tools (raven_status, raven_cve_check…)"

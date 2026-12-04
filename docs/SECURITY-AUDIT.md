@@ -11,6 +11,7 @@ open-source [`security-audit`](https://github.com/cloudflare/security-audit-skil
 | Pin check | `scripts/ops/check-vendor-pins.py` (CI `raven-vendor-pins-check`) |
 | Run engine | `scripts/security/audit_run.py` (stdlib only) |
 | Command | `commands/raven-audit.md` (+ `plugin/commands/`, `core/commands/` copies) |
+| Core edition | `core/skills/security-audit/`: the same pinned copy (the pin check also requires its `UPSTREAM.json` to equal the canonical one). `setup/sr-02-install-files.sh`, `install.sh` and `install-enterprise.sh` copy a vendored skill (one with `UPSTREAM.json`) whole, and put the engine at `<.claude>/scripts/security/audit_run.py` so it finds `<.claude>/skills/security-audit`. `plugin/make-plugin.sh` packs `scripts/security/`. The command looks for the engine in the repo, then `.claude/scripts/security/`, then `~/.claude/scripts/security/`, then the plugin root |
 
 ## Flow
 
@@ -59,7 +60,7 @@ Precedence: **options → `.raven/audit.json` → org caps → defaults.**
 | budget | quick 15 · standard 50 · deep 120 | the skill's max agent invocations, or a preset: `lean` ×0.6, `default`, `thorough` ×1.6 (an org cap limits a preset and the option says so); minimum 6 (quick) / 7 |
 | model | `sonnet` | `opus` needs the user's explicit OK in the conversation (`--confirm-opus`, Rule 8); picking it in the question is that OK; it is never a saved default |
 | out | `~/security-audit-skill/<repo>/run-N` | must be a new folder outside the repo |
-| scope | whole repo minus `core/`, `plugin/`, `raven-core/`, `.claude/scripts/`, `directory/`, `docs/`, top-level `*.md` | `--path` (repeatable) for a scoped run; scoped and quick runs are partial |
+| scope | whole repo minus `core/`, `plugin/`, `raven-core/`, `.claude/scripts/`, `.claude/skills/`, `directory/`, `docs/`, top-level `*.md` | `--path` (repeatable) for a scoped run; scoped and quick runs are partial |
 | diff scope | — | `--pr` (`git diff --name-only origin/<base>...HEAD`; `--base`, default `origin/HEAD`, else `main`/`master`) or `--commit SHA`: the changed files that still exist, minus the excludes above, plus up to 40 in-scope source files that import a changed module or name a changed file's path. Always partial. `options` offers **This PR** and **Last commit** with file counts and a cost estimate, and hides each when its diff is empty |
 | baseline | — | for a diff run, the latest ingested run that is complete and not partial, if its `architecture.md` and `coverage-ledger.json` still exist; the recon agents get them as prior recon. None yet → recon starts fresh (the briefing says which) |
 

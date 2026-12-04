@@ -11,8 +11,11 @@ MIT, pinned in `skills/security-audit/UPSTREAM.json`) in **full audit mode** wit
 resolved by `scripts/security/audit_run.py`. It costs real money: never start it without
 the user's typed go-ahead.
 
-`RUN` below means `python3 scripts/security/audit_run.py` if that file exists in the
-project, else `python3 "${CLAUDE_PLUGIN_ROOT}/scripts/security/audit_run.py"`.
+`RUN` below means `python3 <engine>`, where `<engine>` is the first of these that exists:
+`scripts/security/audit_run.py` (the Raven repo), `.claude/scripts/security/audit_run.py`
+(project install), `~/.claude/scripts/security/audit_run.py` (global install),
+`${CLAUDE_PLUGIN_ROOT}/scripts/security/audit_run.py` (plugin). If none exists, say
+`/raven-audit is not installed here (no audit_run.py)` and stop.
 Other subcommands: `RUN status` (active run), `RUN last` (counts from the latest run),
 `RUN set depth=quick budget=lean` (project defaults; opus is never a saved default).
 

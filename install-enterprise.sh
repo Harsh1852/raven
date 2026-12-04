@@ -227,7 +227,7 @@ echo -e "${G}✅ manifest.org.json → $RAVEN_SYSTEM/manifest.org.json${N}"
 # ─── PROVISION EXISTING USERS ────────────────────────────────────────────────
 echo ""
 echo -e "  ${B}Provision skills/agents to existing users' ~/.claude/ directories?${N}" >/dev/tty
-echo -e "  ${Y}This wires all 35 skills for every existing developer on this machine.${N}" >/dev/tty
+echo -e "  ${Y}This wires all 36 skills for every existing developer on this machine.${N}" >/dev/tty
 echo -e "  1) Yes — provision all users now" >/dev/tty
 echo -e "  2) No  — developers run install.sh themselves on first login" >/dev/tty
 read -p "  → " PROVISION </dev/tty
@@ -246,7 +246,7 @@ if [[ "$PROVISION" == "1" ]]; then
         user_claude="$user_home/.claude"
         mkdir -p "$user_claude"/{skills,agents,commands,scripts}
 
-        # Copy all 35 skills
+        # Copy all 36 skills
         for skill_dir in "$RAVEN_SYSTEM/core/skills"/*/; do
             skill_name=$(basename "$skill_dir")
             skill_md="$skill_dir/SKILL.md"
@@ -257,6 +257,8 @@ if [[ "$PROVISION" == "1" ]]; then
                 mkdir -p "$user_claude/skills/$skill_name/rules"
                 cp "$skill_dir/rules/"*.md "$user_claude/skills/$skill_name/rules/" 2>/dev/null || true
             }
+            # Vendored skills (UPSTREAM.json) ship whole: validators, schema, LICENSE
+            [ -f "$skill_dir/UPSTREAM.json" ] && cp -R "$skill_dir/." "$user_claude/skills/$skill_name/"
         done
 
         # Agents
@@ -267,6 +269,9 @@ if [[ "$PROVISION" == "1" ]]; then
         cp "$RAVEN_SYSTEM/raven-core/"*.py "$user_claude/scripts/" 2>/dev/null || true
         cp "$RAVEN_SYSTEM/core/scripts/"*.py "$user_claude/scripts/" 2>/dev/null || true
         cp "$RAVEN_SYSTEM/setup/sr-detect-workmode.py" "$user_claude/scripts/" 2>/dev/null || true
+        # /raven-audit engine keeps its scripts/security/ layout
+        mkdir -p "$user_claude/scripts/security"
+        cp "$RAVEN_SYSTEM/scripts/security/audit_run.py" "$user_claude/scripts/security/" 2>/dev/null || true
         # Config files
         cp "$RAVEN_SYSTEM/raven-core/"*.json "$user_claude/scripts/" 2>/dev/null || true
 

@@ -66,6 +66,25 @@ class TestVendorPins(unittest.TestCase):
         f.write_bytes(f.read_bytes() + b"\n// local edit\n")
         self.assertTrue(any("HASH MISMATCH" in x for x in self._check()))
 
+    def test_core_copy_is_pinned_and_identical(self):
+        core = ROOT / "core" / "skills" / "security-audit"
+        self.assertIn(core, _load().PINNED_DIRS)
+        self.assertEqual(_load()._bytes(core / "UPSTREAM.json", "lf"),
+                         _load()._bytes(SKILL / "UPSTREAM.json", "lf"))
+
+    def test_pin_drift_between_copies_is_caught(self):
+        core = self.repo / "core" / "skills" / "security-audit"
+        shutil.copytree(SKILL, core)
+        mod = self.mod
+        mod.PINNED_DIRS = [self.copy, core]
+        mod.MIRRORED_PINS = {core: self.copy}
+        pin = json.loads((core / "UPSTREAM.json").read_text(encoding="utf-8"))
+        pin["note"] = "edited"
+        (core / "UPSTREAM.json").write_text(json.dumps(pin), encoding="utf-8")
+        with redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(mod.main(), 1)
+        self.assertIn("PIN DRIFT", out.getvalue())
+
     def test_missing_and_extra_files_are_caught(self):
         (self.copy / "HUNTING.md").unlink()
         (self.copy / "EXTRA.md").write_text("x", encoding="utf-8")

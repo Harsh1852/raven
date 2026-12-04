@@ -23,7 +23,13 @@ REPO = Path(__file__).resolve().parents[2]
 # Every vendored tree Raven ships. A new vendored copy must be listed here.
 PINNED_DIRS = [
     REPO / "skills" / "security-audit",
+    REPO / "core" / "skills" / "security-audit",
 ]
+# Distribution copies: each must carry the same pin as its canonical tree, so
+# both copies are the same upstream bytes (core/skills feeds the installers).
+MIRRORED_PINS = {
+    REPO / "core" / "skills" / "security-audit": REPO / "skills" / "security-audit",
+}
 # Files Raven adds beside the upstream copy; not part of the upstream set.
 RAVEN_FILES = {"UPSTREAM.json"}
 
@@ -108,6 +114,10 @@ def main() -> int:
             continue
         checked += 1
         failures += check_dir(d)
+    for copy, canon in MIRRORED_PINS.items():
+        a, b = copy / "UPSTREAM.json", canon / "UPSTREAM.json"
+        if a.is_file() and b.is_file() and _bytes(a, "lf") != _bytes(b, "lf"):
+            failures.append(f"PIN DRIFT: {a.relative_to(REPO)} != {b.relative_to(REPO)}")
     if failures:
         print("raven-vendor-pins-check: FAIL")
         for f in failures:
