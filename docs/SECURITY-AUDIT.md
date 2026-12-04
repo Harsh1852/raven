@@ -14,13 +14,21 @@ open-source [`security-audit`](https://github.com/cloudflare/security-audit-skil
 
 ## Flow
 
-1. `/raven-audit [quick|standard|deep] [--path P]... [--budget N] [--model sonnet|opus] [--out DIR]`
-2. `audit_run.py start … --dry-run` prints the **Educate briefing** (scope, depth, budget,
+1. `/raven-audit [quick|standard|deep] [--repo | --path P...] [--budget N|lean|default|thorough] [--model sonnet|opus] [--out DIR]`
+2. Missing settings: `audit_run.py options …` returns JSON for at most 4 questions (scope,
+   depth, budget, model) with only valid choices, a recommended pick and a cost estimate
+   each. The model asks them with `AskUserQuestion` (2–4 options each); hosts without it
+   get a numbered list. Settings given as options or saved in `.raven/audit.json` are not
+   asked, so a fully specified command asks nothing. Choices above an org cap are hidden;
+   a question left with one choice is resolved and named in `notes`.
+3. `audit_run.py start … --dry-run` prints the **Educate briefing** (scope, depth, budget,
    model, cost and time estimate, files written). Nothing is written.
-3. You type `go ahead`. `audit_run.py start …` creates the run folder and the marker
+4. You type `go ahead` — typed, because an answer in the question tool is not a prompt and
+   never reaches `push-approve.py`. `audit_run.py start …` creates the run folder and the marker
    `.raven/state/audit-run.json`.
-4. The model reads the skill and runs all six phases in full audit mode with those settings.
-5. `audit_run.py stop` ends the run.
+5. The model reads the skill and runs all six phases in full audit mode with those settings.
+6. `audit_run.py stop` ends the run; `last` prints counts from the latest run folder
+   (verdicts, confirmed severities; never titles or traces). `status` shows the active run.
 
 The skill is guidance-only unless loaded this way; `raven-security` and the triage router
 point full-audit asks at `/raven-audit` (Rule 6), and audit asks tier COMPLEX, never Haiku.
@@ -32,12 +40,13 @@ Precedence: **options → `.raven/audit.json` → org caps → defaults.**
 | Setting | Default | Notes |
 |---|---|---|
 | depth | `standard` (the skill's default) | `quick` · `standard` · `deep` |
-| budget | quick 15 · standard 50 · deep 120 | the skill's max agent invocations; minimum 6 (quick) / 7 |
-| model | `sonnet` | `opus` needs the user's explicit OK in the conversation (`--confirm-opus`, Rule 8) |
+| budget | quick 15 · standard 50 · deep 120 | the skill's max agent invocations, or a preset: `lean` ×0.6, `default`, `thorough` ×1.6 (an org cap limits a preset and the option says so); minimum 6 (quick) / 7 |
+| model | `sonnet` | `opus` needs the user's explicit OK in the conversation (`--confirm-opus`, Rule 8); picking it in the question is that OK; it is never a saved default |
 | out | `~/security-audit-skill/<repo>/run-N` | must be a new folder outside the repo |
 | scope | whole repo minus `core/`, `plugin/`, `raven-core/`, `.claude/scripts/`, `directory/`, `docs/`, top-level `*.md` | `--path` (repeatable) for a scoped run; scoped and quick runs are partial |
 
-`.raven/audit.json` may set `depth`, `budget`, `model` and `out_base`. Org caps live in the
+`.raven/audit.json` may set `depth`, `budget`, `model` (sonnet only) and `out_base`; write it with
+`audit_run.py set depth=quick budget=lean` (`--unset key` removes one). Org caps live in the
 `security_audit` block of `manifest.org.json` (`RAVEN_ORG_MANIFEST`, `.raven/manifest.org.json`,
 `/usr/local/raven/` or `C:\Program Files\Raven\`):
 
@@ -59,8 +68,8 @@ needs the go-ahead. It expires after 4 hours (or at `stop`).
 | `raven-skill-gate.py` | gates repo paths | paths outside the project root are never gated |
 
 push-gate ignores a marker whose run folder is inside the repo, contains it, is the home
-folder or a near-root path, or that lives longer than 4 hours. `audit_run.py validate`
-and `start --dry-run` are read-only.
+folder or a near-root path, or that lives longer than 4 hours. `audit_run.py options`,
+`status`, `last`, `validate` and `start --dry-run` are read-only (`set` and `start` write).
 
 ## Windows
 

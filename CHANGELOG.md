@@ -11,6 +11,7 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.0.0/)
 - `security` skill domain: raven-security (front door), security-specialist (Q&A), security-audit (full audit on explicit request).
 - Audit asks tier COMPLEX (never Haiku); triage shows a visible security-audit hint.
 - `/raven-audit` + `scripts/security/audit_run.py`: Educate briefing (`--dry-run`), then a 4 h run marker; Windows-safe `validate`.
+- Interactive `/raven-audit`: `options` → AskUserQuestion (only missing settings, valid choices only), `set` / `status` / `last`; go-ahead stays typed.
 - route-gate accepts the marker for the router stamp; push-gate allows run-folder writes and the read-only validators; skill gate skips paths outside the project.
 - Directory edition leaves security-audit and /raven-audit out.
 

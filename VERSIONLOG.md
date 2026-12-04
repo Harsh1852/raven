@@ -33,6 +33,11 @@ Minor on 6.1.4. Adds a deep, on-demand audit beside Raven's always-on shallow gu
   `start` writes the run folder and `.raven/state/audit-run.json` (4 h). Opus needs
   `--confirm-opus` (Rule 8). `stop` ends the run. `validate findings|ledger` runs the
   vendored validators read-only on Windows, whose Node lacks `O_NOFOLLOW`.
+- Interactive: `audit_run.py options` returns the missing questions (scope, depth, budget,
+  model; ≤ 4, 2–4 valid choices each, recommended first, cost estimate) and the command asks
+  them with `AskUserQuestion` (numbered list elsewhere). Org-capped choices are hidden;
+  `start` refuses the same values. `set` saves project defaults (never opus), `status` and
+  `last` print the active run and counts from the latest run. The go-ahead stays typed.
 - Gates honour the marker: `route-gate.py` accepts it in place of the 600 s router stamp;
   `push-gate.py` allows run-folder writes, `mkdir` there and `node <skill>/validate-*.cjs`
   (repo writes still need go ahead) and ignores markers that point into the repo or live

@@ -97,7 +97,7 @@ APPROVAL_TTL_SEC = 3600
 
 # /raven-audit: scripts/security/audit_run.py subcommands that only read/print.
 AUDIT_RUN_SCRIPT = "audit_run.py"
-AUDIT_RUN_READ_SUBCOMMANDS = {"validate"}
+AUDIT_RUN_READ_SUBCOMMANDS = {"options", "status", "last", "validate"}
 AUDIT_MARKER_REL = os.path.join(".raven", "state", "audit-run.json")
 AUDIT_MAX_TTL_SEC = 4 * 3600 + 60
 AUDIT_VALIDATORS = {"validate-findings.cjs", "validate-coverage-ledger.cjs"}
@@ -318,7 +318,7 @@ def python_is_read_only(tokens: list) -> bool:
     if os.path.basename(script) in PY_SCRIPTS_OK:
         return True
     if os.path.basename(script) == AUDIT_RUN_SCRIPT and args:
-        # validate prints only; start --dry-run writes nothing.
+        # options / status / last / validate print only; start --dry-run writes nothing.
         return args[0] in AUDIT_RUN_READ_SUBCOMMANDS or (args[0] == "start" and "--dry-run" in args)
     return any(a in PY_READ_FLAGS for a in args)
 

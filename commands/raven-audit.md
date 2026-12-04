@@ -1,7 +1,7 @@
 ---
 name: raven-audit
 description: Full security audit of this repo with the vendored Cloudflare security-audit skill (six phases, many agents, billed). Use only when the user explicitly asks for a full audit or pen test.
-argument-hint: "[quick|standard|deep] [--path P]... [--budget N] [--model sonnet|opus] [--out DIR]"
+argument-hint: "[quick|standard|deep] [--repo | --path P...] [--budget N|lean|default|thorough] [--model sonnet|opus] [--out DIR]"
 ---
 
 # /raven-audit
@@ -13,25 +13,39 @@ the user's typed go-ahead.
 
 `RUN` below means `python3 scripts/security/audit_run.py` if that file exists in the
 project, else `python3 "${CLAUDE_PLUGIN_ROOT}/scripts/security/audit_run.py"`.
+Other subcommands: `RUN status` (active run), `RUN last` (counts from the latest run),
+`RUN set depth=quick budget=lean` (project defaults; opus is never a saved default).
 
 ## Steps
 
 1. **Route visibly (Rule 6):**
    `🪶 Raven gate: Routing through security-audit for a full audit (/raven-audit)`
 
-2. **Briefing (writes nothing):** run `RUN start $ARGUMENTS --dry-run`.
-   - Exit 2: show the `✋ raven-audit:` line, ask for a different setting, stop.
-   - Opus: Rule 8 — never pick it yourself. If `--model opus` is in the arguments, ask
-     the user to confirm Opus and its cost in plain words first; add `--confirm-opus`
-     only after they say yes in this conversation.
-   - Print the briefing as it is. **STOP and wait.** Only a typed `go ahead` / `approved` /
-     `proceed` starts the run (Educate).
+2. **Ask only what is missing:** run `RUN options $ARGUMENTS` (read-only JSON).
+   - `ask` empty → nothing to ask; go to step 3 with `$ARGUMENTS` + `start_args`.
+   - Otherwise ask every entry of `ask` (at most 4) in **one** `AskUserQuestion` call: each
+     entry's `question`, `header`, `multiSelect: false` and its `options` (`label`,
+     `description`) as given — the first option is the recommended one. Do not add, drop
+     or reword choices; they are the only valid ones (org caps already applied).
+   - No `AskUserQuestion` tool on this host: print each question as a numbered list
+     (`1. label — description`), ask the user to reply with numbers, and wait.
+   - Build the arguments: `$ARGUMENTS` + `start_args` + the chosen options' `args`. An
+     `Other` answer to the scope question is a folder: `--path <their text>`.
+   - Opus: Rule 8 — never pick it yourself. Choosing the Opus option in the question is
+     the user's explicit OK (its args carry `--confirm-opus`). If `--model opus` came in
+     `$ARGUMENTS` instead, ask in plain words first and add `--confirm-opus` only on yes.
 
-3. **Start:** run `RUN start $ARGUMENTS --json` with the same arguments. It writes the run
+3. **Briefing (writes nothing):** run `RUN start <arguments> --dry-run`.
+   - Exit 2: show the `✋ raven-audit:` line, re-ask that one setting, repeat.
+   - Print the briefing as it is. **STOP and wait.** Only a typed `go ahead` / `approved` /
+     `proceed` starts the run (Educate). A click in the question tool is not a prompt, so
+     it never reaches `push-approve.py` and never counts as the go-ahead.
+
+4. **Start:** run `RUN start <arguments> --json` with the same arguments. It writes the run
    folder and the marker `.raven/state/audit-run.json` (4 h). Use the returned `marker`
    values below; if it exits 2, show why and stop.
 
-4. **Load the skill in full audit mode.** Read `<marker.skill_dir>/SKILL.md` and follow it.
+5. **Load the skill in full audit mode.** Read `<marker.skill_dir>/SKILL.md` and follow it.
    This is an explicit full-audit request. Resolve setup from the marker, not by asking:
    - Skill directory: `marker.skill_dir` · Target: `marker.target` · Repo name: `marker.repo`
    - Output directory: `marker.run_dir` (already created, outside the repo)
@@ -40,7 +54,7 @@ project, else `python3 "${CLAUDE_PLUGIN_ROOT}/scripts/security/audit_run.py"`.
      `marker.settings.excluded_paths`, is `out_of_scope`. A `partial: true` run says so.
    - Model: launch every delegated agent with `model: marker.settings.model`.
 
-5. **During the run:**
+6. **During the run:**
    - Write only inside `marker.run_dir`. Never edit repo source. Run target code only in
      an OS sandbox the skill accepts; otherwise source-only (`needs_validation`).
    - Validators: run `node <skill_dir>/validate-findings.cjs <run_dir>/findings.json` and
@@ -51,7 +65,7 @@ project, else `python3 "${CLAUDE_PLUGIN_ROOT}/scripts/security/audit_run.py"`.
    - The gates accept the marker: no router stamp needed; run-folder writes and the
      validators pass. Any repo write still needs a fresh go-ahead.
 
-6. **Finish:** after the skill's terminal state (reports written and validators pass, or
-   `run_status: "incomplete"` recorded), run `RUN stop`, then summarise: run folder,
-   `run_status`, counts by verdict and severity (critical/high → P1, medium → P2,
-   low/informational → P3), and anything incomplete. Do not paste exploit details.
+7. **Finish:** after the skill's terminal state (reports written and validators pass, or
+   `run_status: "incomplete"` recorded), run `RUN stop`, then `RUN last` and summarise:
+   run folder, `run_status`, counts by verdict and severity (critical/high → P1,
+   medium → P2, low/informational → P3), and anything incomplete. No exploit details.
