@@ -69,3 +69,18 @@ jobs:
           python-version: "3.12"
       - name: Version consistency (raven-core/VERSION vs every current-version claim)
         run: python3 scripts/ops/check-version-consistency.py
+
+  raven-vendor-pins-check:
+    name: raven-vendor-pins-check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Vendored copies match UPSTREAM.json pins (security-audit)
+        run: python3 scripts/ops/check-vendor-pins.py
+      - name: Vendor pin tests
+        run: python3 -m unittest tests.test_vendor_pins -v
+

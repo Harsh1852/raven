@@ -527,7 +527,7 @@ The pre-commit hook (separate from Claude Code hooks) adds: manifest check · se
 
 | Feature | Claude Code | Codex / Copilot |
 |---|---|---|
-| All 61 skills | ✅ | ✅ |
+| All 62 skills | ✅ | ✅ |
 | Andie orchestration | ✅ | ✅ — mandatory first step |
 | Pre-commit hook | ✅ | ❌ — no hook system |
 | Secret detection at save | ✅ | Conversational only |
@@ -565,7 +565,7 @@ When you open Claude Code in a project for the first time after installing:
   Raven ✅  |  MyProject  |  infra
 ─────────────────────────────────────────────────
   I'm Andie — your AI discipline layer.
-  Guards active. 61 skills loaded.
+  Guards active. 62 skills loaded.
 
   What are you working on today?
 

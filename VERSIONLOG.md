@@ -5,6 +5,30 @@ adds an entry here (newest first), and must pass `scripts/check-version-consiste
 (CI: `raven-version-consistency-check`). Historical changelogs in `docs/` are
 never rewritten — this file is the roll-up index.
 
+## v6.2.0 — 2026-12-04 — Cloudflare security-audit skill, vendored
+
+Minor on 6.1.4. Adds a deep, on-demand audit beside Raven's always-on shallow guards.
+
+- `skills/security-audit/`: the 20 files of
+  [cloudflare/security-audit-skill](https://github.com/cloudflare/security-audit-skill)
+  `skills/security-audit/` at `c1c8a8c` (2026-09-14), copied unedited, plus its MIT
+  `LICENSE` and `UPSTREAM.json` (commit, per-file sha256 over LF bytes, git blob).
+  `.gitattributes` keeps the copy LF on every checkout.
+- `scripts/ops/check-vendor-pins.py` (CI: `raven-vendor-pins-check`) verifies the
+  security-audit pins: no edited, missing or extra file.
+- Skill registry: a `security` domain with layering for `raven-security` (front door),
+  `security-specialist` (persona Q&A) and `security-audit` (full audit on explicit
+  request). `raven-security` hands full audits off and maps severities
+  critical/high → P1, medium → P2, low/informational → P3.
+- Routing: "security audit", "audit", "pentest", "pen test", "vulnerabilities" and
+  "threat model" are COMPLEX signals in `model-router.py` (before, "security audit this
+  codebase" scored SIMPLE, which forces a Haiku subagent under Rule 8). "audit log /
+  trail" stays out. `triage-router.py` shows a visible `security-audit` hint for full
+  audit asks instead of staying silent.
+- The directory edition skips `security-audit` (it copies `*.md` only and would drop the
+  validators and schema). `skills/MANIFEST.json` paths are written POSIX on every OS.
+- The `raven-plugin-v6.1.4.zip` is not rebuilt in this change.
+
 ## v6.1.4 — 2026-11-22 — CI that really scans, stale references, zip cleanup
 
 Patch on 6.1.3. 6.1.3 fixed what the marketplace rejected. 6.1.4 fixes what a deep

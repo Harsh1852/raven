@@ -463,7 +463,9 @@
       ],
       "owner": "raven-core-team",
       "status": "active",
-      "purpose": "Use when doing security review of code, PRs, or before any merge."
+      "purpose": "Use when doing security review of code, PRs, or before any merge.",
+      "domain": "security",
+      "layering": "Front door for security review of code/PRs: manifest-aware CVE + secret checks; hands full audits to security-audit."
     },
     "raven-sync": {
       "name": "raven-sync",
@@ -512,6 +514,18 @@
       "status": "active",
       "purpose": "Use for any Salesforce question \u2014 Apex, SOQL, LWC, Flows, integrations,"
     },
+    "security-audit": {
+      "name": "security-audit",
+      "paths": [
+        "skills/security-audit"
+      ],
+      "owner": "cloudflare (upstream, MIT); vendored by raven-core-team",
+      "status": "active",
+      "purpose": "Security guidance and vulnerability review for codebases, APIs, services, CLI tools, libraries, and daemons. Use for security questions, focused reviews, vulnerability research, security audits, or pe",
+      "domain": "security",
+      "layering": "Full six-phase audit, only on an explicit full-audit request (guidance mode otherwise). Vendored unedited from cloudflare/security-audit-skill, pinned in UPSTREAM.json.",
+      "vendored": true
+    },
     "security-specialist": {
       "name": "security-specialist",
       "paths": [
@@ -519,7 +533,9 @@
       ],
       "owner": "raven-core-team",
       "status": "active",
-      "purpose": "Use for any Application Security question. Assumes Bruce Schneier (security technologist) persona. Deep multi-dimensional analysis. Bullets not prose."
+      "purpose": "Use for any Application Security question. Assumes Bruce Schneier (security technologist) persona. Deep multi-dimensional analysis. Bullets not prose.",
+      "domain": "security",
+      "layering": "Persona Q&A (Schneier) for AppSec questions; never runs an audit or writes artifacts."
     },
     "task-observer": {
       "name": "task-observer",

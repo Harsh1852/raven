@@ -49,6 +49,15 @@ OVERRIDES = {
     "graph-db-specialist": {"domain": "db", "layering": "Leaf specialist under db-specialist routing."},
     "vector-db-specialist": {"domain": "db", "layering": "Leaf specialist under db-specialist routing."},
     "redis-specialist": {"domain": "db", "layering": "Leaf specialist under db-specialist routing."},
+    # -- Security cluster: intentional layering (front door -> persona Q&A -> full audit) --
+    "raven-security": {"domain": "security", "layering": "Front door for security review of code/PRs: manifest-aware CVE + secret checks; hands full audits to security-audit."},
+    "security-specialist": {"domain": "security", "layering": "Persona Q&A (Schneier) for AppSec questions; never runs an audit or writes artifacts."},
+    "security-audit": {
+        "domain": "security",
+        "layering": "Full six-phase audit, only on an explicit full-audit request (guidance mode otherwise). Vendored unedited from cloudflare/security-audit-skill, pinned in UPSTREAM.json.",
+        "owner": "cloudflare (upstream, MIT); vendored by raven-core-team",
+        "vendored": True,
+    },
 }
 
 
@@ -85,7 +94,7 @@ def discover() -> dict:
                 "status": "active",
                 "purpose": _purpose(skill_md),
             })
-            entry["paths"].append(str(d.relative_to(REPO)))
+            entry["paths"].append(d.relative_to(REPO).as_posix())
             entry.update(OVERRIDES.get(name, {}))
     return entries
 
@@ -148,7 +157,7 @@ def main() -> int:
         "skills": entries,
     }
     MANIFEST.write_text(json.dumps(manifest, indent=2) + "\n")
-    print(f"wrote {MANIFEST.relative_to(REPO)} ({len(entries)} skills)")
+    print(f"wrote {MANIFEST.relative_to(REPO).as_posix()} ({len(entries)} skills)")
     return 0
 
 

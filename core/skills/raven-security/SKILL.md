@@ -24,3 +24,19 @@ allowed-tools: Read Bash Grep
 - P1 Critical → secrets exposed, injection possible, auth bypass
 - P2 High → unapproved deps, missing validation
 - P3 Medium → style/pattern issues with security implications
+
+## Full audits → `security-audit`
+This skill is the quick front door: a review of a change, a PR or a few files.
+For a **full, comprehensive or end-to-end audit, a pen test, or report artifacts**,
+hand off to the `security-audit` skill (vendored from cloudflare/security-audit-skill,
+MIT, unedited). Do not run its six-phase workflow from here, and do not load it in
+full audit mode unless the user asked for a full audit. Name the handoff visibly
+(Rule 6): `🪶 Raven gate: Routing through security-audit for a full audit`.
+
+## Mapping security-audit severities
+Only `confirmed` records carry a severity (`severity.overall_severity`).
+- critical, high → **P1**
+- medium → **P2**
+- low, informational → **P3**
+- `needs_validation` → no severity; report it as an open item with its blocker.
+- `rejected` → not a finding.

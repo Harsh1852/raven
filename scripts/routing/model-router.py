@@ -40,6 +40,15 @@ ARCHITECTURE_KEYWORDS = {
     "api", "endpoint", "route", "handler", "service", "layer"
 }
 
+# Full security audit / pen test asks are COMPLEX on their own (+6): a
+# multi-agent audit on a Haiku subagent (SIMPLE, Rule 8) cannot do the work.
+# "audit log", "audit trail" … name Raven's log, not an audit, and stay out.
+AUDIT_SIGNAL = re.compile(
+    r"\b(?:security\s+audit|pen-?\s?test(?:s|ing)?|vulnerabilities|threat[\s-]+model(?:s|ing)?|"
+    r"audit(?:s|ing|ed)?(?!\s*[-_/]?\s*(?:log|logs|trail|trails|row|rows|folder|dir|entry|entries|event|events)\b))\b",
+    re.IGNORECASE,
+)
+
 REASONING_KEYWORDS = {
     "compare", "which", "approach", "pros", "cons", "tradeoff", "should",
     "recommendation", "best", "optimal", "efficient", "trade-off",
@@ -66,6 +75,12 @@ def _score_signal(prompt: str, context: str) -> Tuple[int, List[str]]:
             score += 3
             reasons.append(f"security_keyword:{keyword}")
             break  # Count once per category
+
+    # Full security audit / pen test / threat model (+6 → COMPLEX by itself)
+    audit_hit = AUDIT_SIGNAL.search(prompt)
+    if audit_hit:
+        score += 6
+        reasons.append(f"audit_signal:{audit_hit.group(0).lower()}")
 
     # Architecture keywords (+3)
     for keyword in ARCHITECTURE_KEYWORDS:
@@ -105,6 +120,9 @@ def _score_signal(prompt: str, context: str) -> Tuple[int, List[str]]:
         if not any(x in prompt.lower() for x in ["across", "multiple", "several"]):
             score = max(0, score - 1)
             reasons.append("single_file_bounded_edit")
+
+    if audit_hit:
+        score = max(score, 6)  # an audit ask never drops below COMPLEX
 
     return score, reasons
 

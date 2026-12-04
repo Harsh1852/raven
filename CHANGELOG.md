@@ -5,6 +5,13 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.0.0/)
 
 ---
 
+## [6.2.0] — 2026-12-04 — security-audit skill (vendored)
+
+- Vendored Cloudflare's `security-audit` skill (MIT) unedited at `c1c8a8c`, pinned by sha256; `check-vendor-pins.py` verifies it.
+- `security` skill domain: raven-security (front door), security-specialist (Q&A), security-audit (full audit on explicit request).
+- Audit asks tier COMPLEX (never Haiku); triage shows a visible security-audit hint.
+- Directory edition leaves security-audit out.
+
 ## [6.0] — 2026-10-17 — Jev, local models, and the ask gate
 
 - Current version is 6.0. The README describes only this release.

@@ -95,5 +95,27 @@ class TestBaseRouter(unittest.TestCase):
         self.assertEqual(models["MEDIUM"], "grok-4.6")
 
 
+class TestAuditSignals(unittest.TestCase):
+    """Audit asks must not tier SIMPLE (Rule 8 would force a Haiku subagent)."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.m = _load()
+
+    def test_audit_asks_score_complex(self):
+        for prompt in ("security audit this codebase", "audit this repo", "pentest the api",
+                       "pen test the login flow", "list vulnerabilities in scripts/guards",
+                       "threat model the uploader", "what is wrong — audit and return a report"):
+            score, reasons = self.m._score_signal(prompt, "")
+            self.assertGreaterEqual(score, 6, (prompt, reasons))
+            self.assertTrue(any(r.startswith("audit_signal:") for r in reasons), (prompt, reasons))
+
+    def test_audit_log_words_do_not_trigger(self):
+        for prompt in ("show me the audit log", "tail the audit logs", "what is in the audit trail",
+                       "open the audit folder"):
+            _, reasons = self.m._score_signal(prompt, "")
+            self.assertFalse(any(r.startswith("audit_signal:") for r in reasons), (prompt, reasons))
+
+
 if __name__ == "__main__":
     unittest.main()

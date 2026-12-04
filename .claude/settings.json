@@ -1,6 +1,6 @@
 {
   "version": "1.0",
-  "description": "Raven v6.1.4 — Automated governance gate via Andie",
+  "description": "Raven v6.2.0 — Automated governance gate via Andie",
   "hooks": {
     "UserPromptSubmit": [
       {

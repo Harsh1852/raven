@@ -1,0 +1,3 @@
+# Vendored upstream copies are pinned by sha256 over LF bytes; keep them LF on every checkout.
+skills/security-audit/** text eol=lf
+scripts/memory/vendor/** text eol=lf

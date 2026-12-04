@@ -3,7 +3,7 @@
 ## Overview
 
 Raven is a Claude Code plugin that installs engineering discipline into every Claude session:
-61 skills · 10 guard agents · 12 slash commands · dynamic expert generation.
+62 skills · 10 guard agents · 12 slash commands · dynamic expert generation.
 
 Raven is **not** listed in an Anthropic-hosted plugin marketplace — you install from a local copy, not `claude plugin install giggsoinc/raven`.
 
@@ -35,7 +35,7 @@ Or download `raven-plugin-v4.1.0.zip` from the [latest release](https://github.c
 3. `Settings → Integrations → Plugins → Upload Plugin`
 4. Upload the zip — the console validates it and adds it to your org's plugin library
 5. Toggle **Enable for organisation** (or scope it to specific teams/roles)
-6. Verify: ask Claude *"What Raven skills do you have available?"* — expect a list of 61 skills and 10 guard agents
+6. Verify: ask Claude *"What Raven skills do you have available?"* — expect a list of 62 skills and 10 guard agents
 
 ---
 
@@ -60,7 +60,7 @@ Point the path at a shared network/mounted location containing the cloned or ext
 
 | Component | Count | What it does |
 |---|---|---|
-| Skills | 61 | Andie orchestration + specialists across DB, cloud, security, Salesforce, Odoo, AI/ML, Kafka, K8s, Terraform, and more |
+| Skills | 62 | Andie orchestration + specialists across DB, cloud, security, Salesforce, Odoo, AI/ML, Kafka, K8s, Terraform, and more |
 | Guard agents | 10 | manifest-checker, stack-validator, style-enforcer, architecture-guard, db-guard, skill-guard, claude-mem, guard-git-watch, odoo-guard, salesforce-guard |
 | Slash commands | 12 | `/raven-init` `/raven-harden` `/raven-debug` `/raven-incident` `/raven-registry-sync` and more |
 | Dynamic specialist | 1 | Generates an expert profile on demand for any platform not yet curated — caches and promotes at 3 uses |

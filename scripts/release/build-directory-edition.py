@@ -11,7 +11,10 @@ from PIL import Image
 
 ROOT = Path(__file__).resolve().parents[2]
 OUT = ROOT / "directory" / "raven"
-VERSION = "6.1.4"
+VERSION = "6.2.0"
+# Not instruction-only: security-audit needs its Node validators and report
+# schema, which this *.md-only copy would drop. It ships in the full install only.
+SKIP_SKILLS = {"security-audit"}
 
 FM = re.compile(r"\A---\n(.*?)\n---\n", re.S)
 
@@ -63,7 +66,7 @@ def main():
             dst.parent.mkdir(exist_ok=True)
             dst.write_text(clean(f.read_text(encoding="utf-8"), kind, f.stem), encoding="utf-8"); n += 1
     for sd in sorted((ROOT / "skills").iterdir()):
-        if not (sd / "SKILL.md").exists():
+        if not (sd / "SKILL.md").exists() or sd.name in SKIP_SKILLS:
             continue
         for f in sd.rglob("*.md"):
             dst = OUT / "skills" / sd.name / f.relative_to(sd)
