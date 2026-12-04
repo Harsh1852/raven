@@ -230,13 +230,13 @@ def main() -> None:
 
 
 AUDIT_HINT = (
-    "[RAVEN AUDIT HINT] Full security audit / pen test asked. The full six-phase "
-    "workflow belongs to the `security-audit` skill (vendored, Cloudflare, MIT); "
+    "[RAVEN AUDIT HINT] Full security audit / pen test asked. Offer `/raven-audit`: "
+    "it runs the `security-audit` skill (vendored, Cloudflare, MIT) in full mode; "
     "`raven-security` is the quick PR/file review and `security-specialist` the Q&A "
-    "persona. Load `security-audit` in full audit mode only for an explicit full-audit "
-    "ask; it costs real money, so state depth and budget and wait for go ahead.\n"
+    "persona. Do not run the six phases ad hoc: `/raven-audit` prints the depth, "
+    "budget and cost briefing, then waits for a typed go ahead.\n"
 )
-AUDIT_TOAST = "🪶 Raven → security-audit · full audit asked · ask depth + budget before starting"
+AUDIT_TOAST = "🪶 Raven → /raven-audit · full audit asked · security-audit skill, briefing + go ahead first"
 
 
 def _emit_audit_hint() -> None:

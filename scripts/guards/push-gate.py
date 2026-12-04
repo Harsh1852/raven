@@ -13,6 +13,11 @@ denied and an audit row is written. A gate that exits 0 on error is a bypass.
 Read-only detection is a quote-aware parser, not a token list. A command is
 read-only only when every part of it is understood and safe. Anything the
 parser cannot understand is treated as a write.
+
+/raven-audit: while .raven/state/audit-run.json is active (audit_run.py start,
+4 h max), writes inside its run folder (outside the repo), `mkdir` there, and
+`node <skill>/validate-*.cjs <file>` (the vendored validators only read) pass
+without a fresh go-ahead. Every other write still needs one.
 """
 
 import ast
@@ -89,6 +94,14 @@ REDIR_OK = re.compile(
 )
 
 APPROVAL_TTL_SEC = 3600
+
+# /raven-audit: scripts/security/audit_run.py subcommands that only read/print.
+AUDIT_RUN_SCRIPT = "audit_run.py"
+AUDIT_RUN_READ_SUBCOMMANDS = {"validate"}
+AUDIT_MARKER_REL = os.path.join(".raven", "state", "audit-run.json")
+AUDIT_MAX_TTL_SEC = 4 * 3600 + 60
+AUDIT_VALIDATORS = {"validate-findings.cjs", "validate-coverage-ledger.cjs"}
+MKDIR_FLAGS_OK = {"-p", "--parents"}
 
 
 def repo_root() -> str:
@@ -304,6 +317,9 @@ def python_is_read_only(tokens: list) -> bool:
         return False
     if os.path.basename(script) in PY_SCRIPTS_OK:
         return True
+    if os.path.basename(script) == AUDIT_RUN_SCRIPT and args:
+        # validate prints only; start --dry-run writes nothing.
+        return args[0] in AUDIT_RUN_READ_SUBCOMMANDS or (args[0] == "start" and "--dry-run" in args)
     return any(a in PY_READ_FLAGS for a in args)
 
 
@@ -400,6 +416,93 @@ def bash_is_read_only(command: str) -> bool:
     return all(_segment_is_read_only(seg) for seg in segments)
 
 
+# ── /raven-audit run marker ──────────────────────────────────────────────────
+
+def _norm(path: str) -> str:
+    return os.path.normcase(os.path.realpath(path))
+
+
+def _within(path: str, base: str) -> bool:
+    """True when path is strictly below base (both already normalised)."""
+    return path != base and path.startswith(base.rstrip(os.sep) + os.sep)
+
+
+def audit_marker(root: str):
+    """The active audit-run marker as {run_dir, skill_dir}, or None.
+
+    Written only by audit_run.py start (itself behind the go-ahead). A marker
+    that is expired, too long-lived, or whose run folder is inside the repo,
+    contains it, or is the home dir / a near-root path is ignored.
+    """
+    try:
+        with open(os.path.join(root, AUDIT_MARKER_REL), encoding="utf-8") as fh:
+            m = json.load(fh)
+        now = time.time()
+        started, expires = float(m.get("started_at", 0)), float(m.get("expires_at", 0))
+        if m.get("status") != "active" or not (started <= now < expires):
+            return None
+        if expires - started > AUDIT_MAX_TTL_SEC:
+            return None
+        run_dir, skill_dir = str(m.get("run_dir") or ""), str(m.get("skill_dir") or "")
+    except (OSError, ValueError, TypeError, AttributeError):
+        return None
+    if not (os.path.isabs(run_dir) and os.path.isabs(skill_dir)):
+        return None
+    run_n, root_n = _norm(run_dir), _norm(root)
+    home_n = _norm(os.path.expanduser("~"))
+    if run_n in (root_n, home_n) or _within(run_n, root_n) or _within(root_n, run_n):
+        return None
+    if len([p for p in run_n.split(os.sep) if p]) < 3:
+        return None
+    skill_n = _norm(skill_dir)
+    if not skill_n.endswith(os.path.normcase(os.path.join("skills", "security-audit"))):
+        return None
+    return {"run_dir": run_n, "skill_dir": skill_n}
+
+
+def _in_run_dir(path: str, root: str, marker: dict) -> bool:
+    if not path:
+        return False
+    full = path if os.path.isabs(path) else os.path.join(root, path)
+    return _within(_norm(full), marker["run_dir"])
+
+
+def _audit_segment_ok(segment: str, root: str, marker: dict) -> bool:
+    """mkdir inside the run folder, or a vendored validator run on one file."""
+    if _segment_is_read_only(segment):
+        return True
+    try:
+        tokens = shlex.split(segment)
+    except ValueError:
+        return False
+    if not tokens:
+        return True
+    head = os.path.basename(tokens[0])
+    if head == "mkdir":
+        paths = [a for a in tokens[1:] if a not in MKDIR_FLAGS_OK]
+        if any(a.startswith("-") for a in paths) or not paths:
+            return False
+        return all(_in_run_dir(p, root, marker) for p in paths)
+    if head in ("node", "node.exe"):
+        if len(tokens) != 3:
+            return False  # exactly: node <skill>/validate-*.cjs <file>
+        validator = _norm(tokens[1] if os.path.isabs(tokens[1]) else os.path.join(root, tokens[1]))
+        return (os.path.dirname(validator) == marker["skill_dir"]
+                and os.path.basename(validator) in AUDIT_VALIDATORS)
+    return False
+
+
+def audit_call_ok(tool: str, tool_input: dict, root: str, marker: dict) -> bool:
+    """While an audit run is active: its own writes pass, nothing else does."""
+    if tool in ("Write", "Edit", "MultiEdit", "NotebookEdit"):
+        path = tool_input.get("file_path") or tool_input.get("notebook_path") or ""
+        return _in_run_dir(str(path), root, marker)
+    if tool == "Bash":
+        segments = _split_segments(str(tool_input.get("command") or ""))
+        return segments is not None and all(_audit_segment_ok(s, root, marker) for s in segments)
+    return False
+
+
 # ── mode, approval, audit ────────────────────────────────────────────────────
 
 def educate_mode(root: str) -> str:
@@ -486,6 +589,10 @@ def main() -> None:
 
     if educate_mode(root) == "off":
         sys.exit(0)
+
+    marker = audit_marker(root)
+    if marker and audit_call_ok(tool, payload.get("tool_input") or {}, root, marker):
+        sys.exit(0)  # /raven-audit: run-folder write or read-only validator
 
     if approval_ok(root):
         sys.exit(0)

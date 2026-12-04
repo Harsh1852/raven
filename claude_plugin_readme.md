@@ -3,7 +3,7 @@
 ## Overview
 
 Raven is a Claude Code plugin that installs engineering discipline into every Claude session:
-62 skills · 10 guard agents · 12 slash commands · dynamic expert generation.
+62 skills · 10 guard agents · 13 slash commands · dynamic expert generation.
 
 Raven is **not** listed in an Anthropic-hosted plugin marketplace — you install from a local copy, not `claude plugin install giggsoinc/raven`.
 

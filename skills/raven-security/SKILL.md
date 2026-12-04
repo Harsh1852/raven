@@ -28,8 +28,8 @@ allowed-tools: Read Bash Grep
 ## Full audits → `security-audit`
 This skill is the quick front door: a review of a change, a PR or a few files.
 For a **full, comprehensive or end-to-end audit, a pen test, or report artifacts**,
-hand off to the `security-audit` skill (vendored from cloudflare/security-audit-skill,
-MIT, unedited). Do not run its six-phase workflow from here, and do not load it in
+hand off to `/raven-audit`, which runs the `security-audit` skill (vendored from
+cloudflare/security-audit-skill, MIT, unedited) with a cost briefing first. Do not run its six-phase workflow from here, and do not load it in
 full audit mode unless the user asked for a full audit. Name the handoff visibly
 (Rule 6): `🪶 Raven gate: Routing through security-audit for a full audit`.
 

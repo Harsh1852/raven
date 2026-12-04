@@ -10,7 +10,9 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.0.0/)
 - Vendored Cloudflare's `security-audit` skill (MIT) unedited at `c1c8a8c`, pinned by sha256; `check-vendor-pins.py` verifies it.
 - `security` skill domain: raven-security (front door), security-specialist (Q&A), security-audit (full audit on explicit request).
 - Audit asks tier COMPLEX (never Haiku); triage shows a visible security-audit hint.
-- Directory edition leaves security-audit out.
+- `/raven-audit` + `scripts/security/audit_run.py`: Educate briefing (`--dry-run`), then a 4 h run marker; Windows-safe `validate`.
+- route-gate accepts the marker for the router stamp; push-gate allows run-folder writes and the read-only validators; skill gate skips paths outside the project.
+- Directory edition leaves security-audit and /raven-audit out.
 
 ## [6.0] — 2026-10-17 — Jev, local models, and the ask gate
 

@@ -25,8 +25,20 @@ Minor on 6.1.4. Adds a deep, on-demand audit beside Raven's always-on shallow gu
   codebase" scored SIMPLE, which forces a Haiku subagent under Rule 8). "audit log /
   trail" stays out. `triage-router.py` shows a visible `security-audit` hint for full
   audit asks instead of staying silent.
+- `/raven-audit` (`commands/raven-audit.md`) + `scripts/security/audit_run.py` (stdlib):
+  `start [depth] --path --budget --model --out` resolves options → `.raven/audit.json` →
+  org caps (`manifest.org.json` `security_audit`) → defaults (quick 15 / standard 50 /
+  deep 120 agents, Sonnet, `~/security-audit-skill/<repo>/run-N`, repo minus mirrors and
+  docs). `--dry-run` prints the Educate briefing and writes nothing; after `go ahead`,
+  `start` writes the run folder and `.raven/state/audit-run.json` (4 h). Opus needs
+  `--confirm-opus` (Rule 8). `stop` ends the run. `validate findings|ledger` runs the
+  vendored validators read-only on Windows, whose Node lacks `O_NOFOLLOW`.
+- Gates honour the marker: `route-gate.py` accepts it in place of the 600 s router stamp;
+  `push-gate.py` allows run-folder writes, `mkdir` there and `node <skill>/validate-*.cjs`
+  (repo writes still need go ahead) and ignores markers that point into the repo or live
+  over 4 h; `raven-skill-gate.py` no longer gates paths outside the project root.
 - The directory edition skips `security-audit` (it copies `*.md` only and would drop the
-  validators and schema). `skills/MANIFEST.json` paths are written POSIX on every OS.
+  validators and schema) and `/raven-audit` (it runs a script). `skills/MANIFEST.json` paths are written POSIX on every OS.
 - The `raven-plugin-v6.1.4.zip` is not rebuilt in this change.
 
 ## v6.1.4 — 2026-11-22 — CI that really scans, stale references, zip cleanup

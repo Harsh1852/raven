@@ -54,7 +54,7 @@ OVERRIDES = {
     "security-specialist": {"domain": "security", "layering": "Persona Q&A (Schneier) for AppSec questions; never runs an audit or writes artifacts."},
     "security-audit": {
         "domain": "security",
-        "layering": "Full six-phase audit, only on an explicit full-audit request (guidance mode otherwise). Vendored unedited from cloudflare/security-audit-skill, pinned in UPSTREAM.json.",
+        "layering": "Full six-phase audit, only on explicit request via /raven-audit (scripts/security/audit_run.py); guidance mode otherwise. Vendored unedited from cloudflare/security-audit-skill, pinned in UPSTREAM.json.",
         "owner": "cloudflare (upstream, MIT); vendored by raven-core-team",
         "vendored": True,
     },

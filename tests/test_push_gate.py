@@ -9,6 +9,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -197,6 +198,78 @@ class TestHookRunGate(unittest.TestCase):
             self.assertNotIn("gate-fail-closed", "".join(
                 p.read_text() for p in (Path(td) / ".raven" / "audit").glob("*.log")
             ) if (Path(td) / ".raven" / "audit").exists() else "")
+
+
+class TestAuditRunMarker(unittest.TestCase):
+    """/raven-audit: the active marker opens the run folder only — never the repo."""
+
+    def setUp(self):
+        self.td = tempfile.TemporaryDirectory()
+        base = Path(self.td.name).resolve()
+        self.root = base / "proj"
+        (self.root / ".raven" / "state").mkdir(parents=True)
+        self.run_dir = base / "audits" / "proj" / "run-1"
+        self.run_dir.mkdir(parents=True)
+        self.skill = ROOT / "skills" / "security-audit"
+        self.write_marker()
+
+    def tearDown(self):
+        self.td.cleanup()
+
+    def write_marker(self, **over):
+        now = time.time()
+        m = {"status": "active", "run_dir": str(self.run_dir), "skill_dir": str(self.skill),
+             "started_at": now - 5, "expires_at": now + 3600}
+        m.update(over)
+        (self.root / ".raven" / "state" / "audit-run.json").write_text(json.dumps(m), encoding="utf-8")
+
+    def decide(self, tool, **tool_input):
+        buf = io.StringIO()
+        payload = json.dumps({"tool_name": tool, "tool_input": tool_input})
+        with patch.object(gate, "repo_root", return_value=str(self.root)):
+            with patch.object(sys, "stdin", io.StringIO(payload)), patch("sys.stdout", buf):
+                try:
+                    gate.main()
+                except SystemExit:
+                    pass
+        return "deny" if "deny" in buf.getvalue() else "allow"
+
+    def test_run_folder_writes_pass(self):
+        self.assertEqual(self.decide("Write", file_path=str(self.run_dir / "findings.json")), "allow")
+        self.assertEqual(self.decide("Edit", file_path=str(self.run_dir / "agents" / "h1" / "scratch" / "n.md")), "allow")
+        self.assertEqual(self.decide("Bash", command=f"mkdir -p '{self.run_dir / 'agents' / 'h1' / 'scratch'}'"), "allow")
+
+    def test_validators_pass_only_in_exact_form(self):
+        v = self.skill / "validate-findings.cjs"
+        f = self.run_dir / "findings.json"
+        self.assertEqual(self.decide("Bash", command=f"node '{v}' '{f}'"), "allow")
+        self.assertEqual(self.decide("Bash", command=f"node -e 'x' '{v}' '{f}'"), "deny")
+        self.assertEqual(self.decide("Bash", command=f"node '{self.run_dir / 'tools' / 'x.cjs'}' '{f}'"), "deny")
+
+    def test_repo_writes_still_need_go_ahead(self):
+        self.assertEqual(self.decide("Write", file_path=str(self.root / "src" / "app.py")), "deny")
+        self.assertEqual(self.decide("Write", file_path="src/app.py"), "deny")
+        self.assertEqual(self.decide("Bash", command=f"mkdir -p '{self.root / 'x'}'"), "deny")
+        self.assertEqual(self.decide("Bash", command=f"mkdir -p '{self.run_dir / 'a'}' && rm -rf '{self.root}'"), "deny")
+        self.assertEqual(self.decide("Bash", command="python3 scripts/security/audit_run.py start quick"), "deny")
+
+    def test_bad_markers_open_nothing(self):
+        target = str(self.run_dir / "findings.json")
+        for over in ({"status": "ended"}, {"expires_at": time.time() - 1},
+                     {"expires_at": time.time() + 10 * 3600},  # longer than 4 h
+                     {"run_dir": str(self.root / "audit")},      # inside the repo
+                     {"run_dir": str(self.root.parent)},          # contains the repo
+                     {"skill_dir": str(self.run_dir)}):           # not the vendored skill
+            self.write_marker(**over)
+            self.assertEqual(self.decide("Write", file_path=target), "deny", over)
+
+    def test_read_only_audit_run_subcommands_always_pass(self):
+        (self.root / ".raven" / "state" / "audit-run.json").unlink()
+        self.assertTrue(gate.bash_is_read_only("python3 scripts/security/audit_run.py validate ledger x.json"))
+        self.assertTrue(gate.bash_is_read_only("python3 scripts/security/audit_run.py start quick --dry-run"))
+        self.assertFalse(gate.bash_is_read_only("python3 scripts/security/audit_run.py start quick"))
+        self.assertFalse(gate.bash_is_read_only("python3 scripts/security/audit_run.py stop"))
+        self.assertEqual(self.decide("Write", file_path=str(self.run_dir / "findings.json")), "deny")
 
 
 class TestApproveQuoting(unittest.TestCase):

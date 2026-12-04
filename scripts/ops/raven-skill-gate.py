@@ -236,10 +236,17 @@ def main() -> int:
         return 0
     file_path = (hook_input.get("tool_input") or {}).get("file_path", "") or \
                 (hook_input.get("tool_input") or {}).get("notebook_path", "")
+    if not file_path:
+        return 0
+    root = Path.cwd().resolve()  # hooks run in the project dir; .raven/ paths above are cwd-relative too
+    target = Path(file_path)
+    target = (target if target.is_absolute() else root / target).resolve()
     try:
-        rel = str(Path(file_path).resolve().relative_to(Path.cwd().resolve()))
-    except Exception:
-        rel = file_path
+        rel = target.relative_to(root).as_posix()
+    except ValueError:
+        # Outside the project (e.g. a /raven-audit run folder under
+        # ~/security-audit-skill/): not repo code, so not this gate's business.
+        return 0
     if not _in_scope(rel, policy):
         return 0
 

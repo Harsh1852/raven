@@ -184,3 +184,17 @@ def test_gate_latency_under_100ms(tmp_path):
     _run_gate(tmp_path)
     elapsed = (time.perf_counter() - start) * 1000
     assert elapsed < 100, f"gate took {elapsed:.0f}ms (budget 100ms)"
+
+
+def test_paths_outside_project_are_never_gated(tmp_path):
+    # /raven-audit writes findings.json / coverage-ledger.json under
+    # ~/security-audit-skill/<repo>/run-N — outside the project root.
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    _policy(proj)  # hard mode, no marker: repo writes block
+    outside = tmp_path / "audits" / "run-1" / "findings.json"
+    payload = json.dumps({"tool_name": "Write", "tool_input": {"file_path": str(outside)}, "session_id": "s1"})
+    r = subprocess.run(["python3", str(GATE)], cwd=proj, input=payload,
+                       capture_output=True, text=True, timeout=10)
+    assert r.returncode == 0, r.stderr
+    assert _run_gate(proj).returncode == 2  # repo path still blocked

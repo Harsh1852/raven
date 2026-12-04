@@ -15,6 +15,8 @@ VERSION = "6.2.0"
 # Not instruction-only: security-audit needs its Node validators and report
 # schema, which this *.md-only copy would drop. It ships in the full install only.
 SKIP_SKILLS = {"security-audit"}
+# /raven-audit runs scripts/security/audit_run.py; nothing runs in this edition.
+SKIP_COMMANDS = {"raven-audit.md"}
 
 FM = re.compile(r"\A---\n(.*?)\n---\n", re.S)
 
@@ -62,6 +64,8 @@ def main():
     n = 0
     for kind, src in (("command", "commands"), ("agent", "agents")):
         for f in sorted((ROOT / src).glob("*.md")):
+            if f.name in SKIP_COMMANDS:
+                continue
             dst = OUT / src / f.name
             dst.parent.mkdir(exist_ok=True)
             dst.write_text(clean(f.read_text(encoding="utf-8"), kind, f.stem), encoding="utf-8"); n += 1

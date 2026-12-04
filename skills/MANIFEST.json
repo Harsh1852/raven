@@ -523,7 +523,7 @@
       "status": "active",
       "purpose": "Security guidance and vulnerability review for codebases, APIs, services, CLI tools, libraries, and daemons. Use for security questions, focused reviews, vulnerability research, security audits, or pe",
       "domain": "security",
-      "layering": "Full six-phase audit, only on an explicit full-audit request (guidance mode otherwise). Vendored unedited from cloudflare/security-audit-skill, pinned in UPSTREAM.json.",
+      "layering": "Full six-phase audit, only on explicit request via /raven-audit (scripts/security/audit_run.py); guidance mode otherwise. Vendored unedited from cloudflare/security-audit-skill, pinned in UPSTREAM.json.",
       "vendored": true
     },
     "security-specialist": {

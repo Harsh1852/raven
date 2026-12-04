@@ -34,7 +34,7 @@ class TestTriageAuditHint(unittest.TestCase):
                        "threat model the uploader", "run a full security review"):
             body = self._run(prompt)
             self.assertIsNotNone(body, prompt)
-            self.assertIn("security-audit", body["systemMessage"], prompt)
+            self.assertIn("/raven-audit", body["systemMessage"], prompt)
             self.assertIn("RAVEN AUDIT HINT", body["hookSpecificOutput"]["additionalContext"], prompt)
 
     def test_hint_rides_along_with_an_andie_offer(self):

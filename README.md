@@ -116,7 +116,7 @@ This is also where **Andie-Jr** earns its keep: once the manifest is in place, a
 - **2 orchestrators** — Andie (plan-first, one hard gate, critic voice) and Andie-Jr (brownfield debug, max 2 rounds)
 - **Deterministic routers** — repo-state + intent routing with visible one-line toasters; never routes silently
 - **62 domain skills** — FastAPI, Postgres, K8s, Terraform, Salesforce, Odoo, Oracle, AWS/GCP/Azure, and more, loaded only when your work matches
-- **Full security audit (on request)** — the `security-audit` skill, vendored unedited from [cloudflare/security-audit-skill](https://github.com/cloudflare/security-audit-skill) (MIT) and pinned by sha256 in `skills/security-audit/UPSTREAM.json` (`scripts/ops/check-vendor-pins.py`). It runs a six-phase multi-agent audit only when you explicitly ask for a full audit or pen test. Audit asks tier COMPLEX, never Haiku, and triage names `security-audit` visibly.
+- **Full security audit (on request)** — the `security-audit` skill, vendored unedited from [cloudflare/security-audit-skill](https://github.com/cloudflare/security-audit-skill) (MIT) and pinned by sha256 in `skills/security-audit/UPSTREAM.json` (`scripts/ops/check-vendor-pins.py`). It runs a six-phase multi-agent audit only through `/raven-audit` (briefing with depth, budget and cost estimate, then your typed go-ahead). See [docs/SECURITY-AUDIT.md](docs/SECURITY-AUDIT.md). Audit asks tier COMPLEX, never Haiku, and triage names `security-audit` visibly.
 - **Local guards** — secret scan + CVE check (CVSS >7 blocks) at every commit; optional edit gate (`raven-skill-gate`, shadow/soft/hard modes); style and architecture checks
 - **Cost-aware model routing** — prompts classified to the cheapest adequate tier; secret-laden context forced to a local model
 - **Educate (default guided)** — `.raven/educate.json` (missing = guided). Claude PreToolUse **denies** writes until `go ahead`. Other IDEs: same loop from the boot file (`educate=`). Off: `educate off` or `Lucky` (persists; SessionStart does not wipe the file). Read-only research always passes.
@@ -265,7 +265,7 @@ A stdio server, launched as `python3 ${CLAUDE_PLUGIN_ROOT}/mcp/server.py`. `CLAU
 
 ### Slash commands (`core/commands/`)
 
-`/andie`, `/andie-jr`, `/raven-init`, `/raven-debug`, `/raven-approve`, `/raven-harden`, `/raven-incident`, `/raven-scaffold`, `/raven-search`, `/raven-sync`, `/raven-registry-register`, `/raven-registry-sync`, `/run-costs`.
+`/andie`, `/andie-jr`, `/raven-init`, `/raven-debug`, `/raven-approve`, `/raven-harden`, `/raven-incident`, `/raven-scaffold`, `/raven-search`, `/raven-sync`, `/raven-registry-register`, `/raven-registry-sync`, `/run-costs`, `/raven-audit`.
 
 ### Guard agents (`agents/`)
 
