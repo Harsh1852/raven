@@ -2,7 +2,7 @@
   <img src="./assets/raven-banner.png" alt="Raven — Guardrails before you ship." width="800"/>
 </p>
 
-# Raven v6.2.0 — The Open-Source Solution to AI Comprehension Debt.
+# Raven v6.1.4 — The Open-Source Solution to AI Comprehension Debt.
 
 AI Engineering Discipline for Comprehension Debt. Andie, the multi-dimensional thinking agent, pressure-tests the change from every angle before a line is written.
 
@@ -116,7 +116,7 @@ This is also where **Andie-Jr** earns its keep: once the manifest is in place, a
 - **2 orchestrators** — Andie (plan-first, one hard gate, critic voice) and Andie-Jr (brownfield debug, max 2 rounds)
 - **Deterministic routers** — repo-state + intent routing with visible one-line toasters; never routes silently
 - **62 domain skills** — FastAPI, Postgres, K8s, Terraform, Salesforce, Odoo, Oracle, AWS/GCP/Azure, and more, loaded only when your work matches
-- **Full security audit (on request)** — the `security-audit` skill, vendored unedited from [cloudflare/security-audit-skill](https://github.com/cloudflare/security-audit-skill) (MIT) and pinned by sha256 in `skills/security-audit/UPSTREAM.json` (`scripts/ops/check-vendor-pins.py`). It runs a six-phase multi-agent audit only through `/raven-audit` (briefing with depth, budget and cost estimate, then your typed go-ahead). See [docs/SECURITY-AUDIT.md](docs/SECURITY-AUDIT.md). Audit asks tier COMPLEX, never Haiku, and triage names `security-audit` visibly.
+- **Full security audit (on request)** — the `security-audit` skill, vendored unedited from [cloudflare/security-audit-skill](https://github.com/cloudflare/security-audit-skill) (MIT) and pinned by sha256 in `skills/security-audit/UPSTREAM.json` (`scripts/ops/check-vendor-pins.py`). It runs a six-phase multi-agent audit only through `/raven-audit` (briefing with depth, budget and cost estimate, then your typed go-ahead). See [docs/SECURITY-AUDIT.md](docs/SECURITY-AUDIT.md). Full-audit asks tier COMPLEX and other audit asks at least MEDIUM, so an audit never lands on Haiku; no hook suggests `/raven-audit`, the model chooses it.
 - **Local guards** — secret scan + CVE check (CVSS >7 blocks) at every commit; optional edit gate (`raven-skill-gate`, shadow/soft/hard modes); style and architecture checks
 - **Cost-aware model routing** — prompts classified to the cheapest adequate tier; secret-laden context forced to a local model
 - **Educate (default guided)** — `.raven/educate.json` (missing = guided). Claude PreToolUse **denies** writes until `go ahead`. Other IDEs: same loop from the boot file (`educate=`). Off: `educate off` or `Lucky` (persists; SessionStart does not wipe the file). Read-only research always passes.
@@ -373,7 +373,7 @@ diagrams: [business view](docs/AUDIT/Agent_token_architecture_business.html) ·
 
 ## Raven 6.1
 
-Raven 6.2.0 is the current release (it adds the vendored `security-audit` skill); the 6.1 line is described below. The 6.0 zip is removed so the updater sees this build. One plugin covers Claude, Grok, Codex, Cursor, Windsurf, VS Code, AntiGravity, Gemini, and Replit.
+Raven 6.1.4 is the current release; the 6.1 line is described below. The 6.0 zip is removed so the updater sees this build. One plugin covers Claude, Grok, Codex, Cursor, Windsurf, VS Code, AntiGravity, Gemini, and Replit.
 
 **How Jev works.** See [Jev](#jev) above. Setup opens the local key page first. After the key is stored, each prompt is sent to System 1. Jev only chooses an approved model. It does not run the prompt, and Raven does not read a TypeSafe token balance.
 
@@ -436,4 +436,4 @@ This repo is the **free tier — everything runs local**, MIT-licensed, complete
   <strong>Built by <a href="https://giggso.com">Giggso</a> · <a href="https://github.com/giggsoinc/raven">GitHub</a> · MIT License</strong>
 </p>
 
-*Raven 6.2.0 — one plugin, every host. Governance for AI coding at the speed of thought.*
+*Raven 6.1.4 — one plugin, every host. Governance for AI coding at the speed of thought.*

@@ -40,14 +40,40 @@ ARCHITECTURE_KEYWORDS = {
     "api", "endpoint", "route", "handler", "service", "layer"
 }
 
-# Full security audit / pen test asks are COMPLEX on their own (+6): a
-# multi-agent audit on a Haiku subagent (SIMPLE, Rule 8) cannot do the work.
-# "audit log", "audit trail" … name Raven's log, not an audit, and stay out.
-AUDIT_SIGNAL = re.compile(
-    r"\b(?:security\s+audit|pen-?\s?test(?:s|ing)?|vulnerabilities|threat[\s-]+model(?:s|ing)?|"
-    r"audit(?:s|ing|ed)?(?!\s*[-_/]?\s*(?:log|logs|trail|trails|row|rows|folder|dir|entry|entries|event|events)\b))\b",
+# Audit asks, two levels. A SIMPLE tier means a Haiku subagent (Rule 8), which
+# cannot do audit work, so no audit ask may tier SIMPLE:
+#   full audit (pen test, threat model, "audit the repo") → COMPLEX (+6, floor 6)
+#   any other audit / vulnerability mention              → at least MEDIUM (floor 3)
+FULL_AUDIT_INTENT = re.compile(
+    r"\b(?:security\s+audit\w*|pen-?\s?test\w*|threat[\s-]+model\w*|"
+    r"(?:find|hunt|list)\s+(?:\w+\s+){0,2}vulnerabilit(?:y|ies)|"
+    r"(?:full|comprehensive|end-to-end|complete)\s+(?:security\s+)?(?:review|audit)|"
+    r"audit\s+(?:the\s+|this\s+|my\s+|our\s+)?(?:whole\s+|entire\s+)?"
+    r"(?:codebase|code\s*base|repo|repository|project|app|service|code))\b",
+    re.IGNORECASE)
+# Lighter mentions. "audit log", "audit trail" … name Raven's own log, not an audit.
+AUDIT_MENTION = re.compile(
+    r"\b(?:audit(?:s|ing|ed)?(?!\s*[-_/]?\s*(?:log|logs|trail|trails|row|rows|folder|dir|"
+    r"entry|entries|event|events)\b)|vulnerabilit(?:y|ies)|vulns?)\b",
     re.IGNORECASE,
 )
+# Package-manager audit commands are tooling, not an audit ask: removed before matching.
+TOOL_AUDIT = re.compile(
+    r"\b(?:npm|pnpm|yarn|pip|cargo|bundle|bundler|composer|gem)[\s-]+audit\b",
+    re.IGNORECASE,
+)
+
+
+def audit_level(prompt: str) -> Tuple[Optional[str], str]:
+    """('full' | 'mention' | None, matched text) for a prompt."""
+    text = TOOL_AUDIT.sub(" ", prompt or "")
+    hit = FULL_AUDIT_INTENT.search(text)
+    if hit:
+        return "full", hit.group(0).lower()
+    hit = AUDIT_MENTION.search(text)
+    if hit:
+        return "mention", hit.group(0).lower()
+    return None, ""
 
 REASONING_KEYWORDS = {
     "compare", "which", "approach", "pros", "cons", "tradeoff", "should",
@@ -76,11 +102,14 @@ def _score_signal(prompt: str, context: str) -> Tuple[int, List[str]]:
             reasons.append(f"security_keyword:{keyword}")
             break  # Count once per category
 
-    # Full security audit / pen test / threat model (+6 → COMPLEX by itself)
-    audit_hit = AUDIT_SIGNAL.search(prompt)
-    if audit_hit:
+    # Full security audit / pen test / threat model (+6 → COMPLEX by itself);
+    # a lighter audit or vulnerability mention only keeps the ask off SIMPLE
+    audit, audit_text = audit_level(prompt)
+    if audit == "full":
         score += 6
-        reasons.append(f"audit_signal:{audit_hit.group(0).lower()}")
+        reasons.append(f"audit_signal:{audit_text}")
+    elif audit == "mention":
+        reasons.append(f"audit_mention:{audit_text}")
 
     # Architecture keywords (+3)
     for keyword in ARCHITECTURE_KEYWORDS:
@@ -121,8 +150,10 @@ def _score_signal(prompt: str, context: str) -> Tuple[int, List[str]]:
             score = max(0, score - 1)
             reasons.append("single_file_bounded_edit")
 
-    if audit_hit:
-        score = max(score, 6)  # an audit ask never drops below COMPLEX
+    if audit == "full":
+        score = max(score, 6)  # a full audit ask never drops below COMPLEX
+    elif audit == "mention":
+        score = max(score, 3)  # any other audit ask never drops to SIMPLE (Haiku)
 
     return score, reasons
 

@@ -6,12 +6,17 @@ Stdlib only. Resolves the settings of one full audit, writes the audit-run
 marker the gates recognise, and prints the Educate briefing.
 
   start [quick|standard|deep] [--repo | --path P... | --pr [--base B] | --commit SHA]
-        [--budget N|lean|default|thorough] [--model sonnet|opus|fable]
-        [--out DIR] [--preflight ok|skipped] [--dry-run] [--json]
-                            opus / fable (Rule 8) need the user's typed OK: a
-                            message starting `use opus` / `use fable` (recorded by
-                            push-approve.py in .raven/state/model-ok.json, 10 min,
-                            used up by start)
+        [--budget N|lean|default|thorough] [--model sonnet]
+        [--out DIR] [--preflight ok|skipped] [--session-model NAME]
+        [--dry-run] [--json]
+                            every audit agent runs on Sonnet; --model accepts
+                            only sonnet (kept so existing calls still parse)
+                            --session-model: the fallback when the Sonnet check
+                            fails or the host cannot pick a model per agent.
+                            The agents run on the session's own model. Opus /
+                            Fable (Rule 8) need a dry run with the same name
+                            first and a go ahead typed after it; any other
+                            model (Haiku, GPT, Gemini…) proceeds with a note
                             --preflight: what the command's one-call model
                             check found (ok) or that it could not run (skipped).
                             Recorded in the marker and the ingested row only;
@@ -28,9 +33,6 @@ marker the gates recognise, and prints the Educate briefing.
                             entry for /raven-harden; --pending is the Stop hook
   stop                      end the active run (marker → ended)
   node-check                one line for setup: direct | wrapper | missing (Node)
-  grant opus|fable          the same OK, typed by the user in their own terminal
-                            (hosts without Raven's hooks; push-gate denies it to
-                            the model on Claude Code)
   validate findings|ledger FILE
                             run the vendored validator read-only; on hosts
                             whose Node lacks O_NOFOLLOW (Windows) Raven does
@@ -44,6 +46,10 @@ an error, never silently lowered.
 The marker (.raven/state/audit-run.json) lets route-gate accept the run in
 place of the 600 s router stamp and lets push-gate allow writes inside the
 run folder only. It expires after 4 hours. Repo writes still need go ahead.
+
+--dry-run writes nothing, except for an Opus/Fable --session-model: then it
+records when that briefing was shown (.raven/state/audit-confirm.json, 30 min),
+so start can check that .raven/.push-approved is newer than the briefing.
 """
 from __future__ import annotations
 
@@ -67,10 +73,7 @@ PROJECT_CFG_REL = Path(".raven") / "audit.json"
 MARKER_TTL_SEC = 4 * 3600
 
 DEPTHS = ("quick", "standard", "deep")
-MODELS = ("sonnet", "opus", "fable")
-GATED_MODELS = ("opus", "fable")  # Rule 8: never auto-selected, typed OK per run
-MODEL_OK_REL = Path(".raven") / "state" / "model-ok.json"
-MODEL_OK_TTL_SEC = 600
+MODELS = ("sonnet",)  # every audit agent runs on Sonnet; there is no model choice
 DEFAULT_BUDGET = {"quick": 15, "standard": 50, "deep": 120}
 # Skill rule: 4 reconnaissance calls + critic reserve + at least one verifier.
 MIN_BUDGET = {"quick": 4 + 1 + 1, "standard": 4 + 2 + 1, "deep": 4 + 2 + 1}
@@ -91,12 +94,18 @@ ORG_PATHS = (
     Path("C:/Program Files/Raven/manifest.org.json"),
 )
 # Per agent invocation, estimate only (not billed). Measured 2026-12-04:
-# quick/15 agents on Sonnet 5.5 = $4.66 in 11 min (8 files); standard on Opus
-# 5.5 ≈ $105 / ~68 agents in ~86 min (~60 files). See docs/SECURITY-AUDIT.md.
-# sonnet / opus measured (docs/SECURITY-AUDIT.md); fable = 2x opus by list price
-# ($8/$40 vs $4/$20 per MTok), time not measured (opus figure used).
+# quick/15 agents on Sonnet 5.5 = $4.66 in 11 min (8 files). See docs/SECURITY-AUDIT.md.
+# Opus / Fable figures are reference only (session-model fallback); any other
+# model has no figure and the briefing says "not measured".
 USD_PER_AGENT = {"sonnet": 0.35, "opus": 1.60, "fable": 3.20}
 MIN_PER_AGENT = {"sonnet": 0.75, "opus": 1.30, "fable": 1.30}
+# Session-model fallback. A name, not a path or a command.
+SESSION_MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/@\[\]-]{0,63}$")
+PREMIUM_MARKERS = ("opus", "fable")  # Rule 8: never without a fresh OK
+CONFIRM_REL = Path(".raven") / "state" / "audit-confirm.json"
+CONFIRM_TTL_SEC = 30 * 60
+APPROVAL_REL = Path(".raven") / ".push-approved"
+APPROVAL_TTL_SEC = 3600  # same as push-gate.py
 
 
 class SettingsError(ValueError):
@@ -137,7 +146,7 @@ def _read_json(path: Path):
 # ── settings ─────────────────────────────────────────────────────────────────
 
 def org_caps(root: Path) -> dict:
-    """security_audit block of the org manifest: max_budget, depths, allow_opus, allow_fable."""
+    """security_audit block of the org manifest: max_budget, depths."""
     candidates = []
     env = os.environ.get("RAVEN_ORG_MANIFEST", "")
     if env and "://" not in env:
@@ -331,21 +340,18 @@ def resolve(args, root: Path) -> dict:
     if cap is not None and budget > cap:
         raise SettingsError(f"budget {budget} is above the org cap {cap} ({caps.get('_source')})")
 
-    model = pick("model", getattr(args, "model", None), DEFAULT_MODEL)
-    if model not in MODELS:
-        raise SettingsError(f"model must be one of {', '.join(MODELS)} (got {model!r})")
-    model_ok = None
-    if model in GATED_MODELS:
-        if src["model"] != "option":
-            raise SettingsError(f"{model} cannot come from a saved default (Rule 8: never auto-"
-                                f"{model.capitalize()}); pass --model {model} per run")
-        if caps.get(f"allow_{model}") is False:
-            raise SettingsError(f"{model} is not allowed by org caps ({caps.get('_source')})")
-        model_ok = read_model_ok(root, model)
-        if not model_ok:
-            raise SettingsError(f"{model} needs the user's typed OK (Rule 8): ask them to send a message "
-                                f"that starts with `use {model}`, then run this again "
-                                f"(the OK lasts 10 min and covers one run)")
+    session_model = getattr(args, "session_model", None)
+    if session_model is not None:
+        if getattr(args, "model", None) is not None:
+            raise SettingsError("give --model or --session-model, not both")
+        if not SESSION_MODEL_RE.match(session_model):
+            raise SettingsError(f"--session-model must be a model name (got {session_model!r})")
+        model = session_model
+        src["model"] = "session"
+    else:
+        model = pick("model", getattr(args, "model", None), DEFAULT_MODEL)
+        if model not in MODELS:
+            raise SettingsError(f"every audit agent runs on Sonnet; there is no other model (got {model!r})")
 
     out = getattr(args, "out", None)
     if out:
@@ -401,10 +407,12 @@ def resolve(args, root: Path) -> dict:
 
     return {
         "depth": depth, "budget": budget, "model": model, "run_dir": str(run_dir),
+        "model_source": "session" if session_model is not None else "sonnet",
+        "model_tier": model_tier(model),
         "scope_kind": scope_kind, "scope_paths": scope,
         "excluded_paths": list(DEFAULT_EXCLUDES) if scope_kind == "repo" else [],
         "partial": scope_kind != "repo" or depth == "quick",
-        "diff": diff, "baseline": baseline, "base": (diff or {}).get("ref"), "model_ok": model_ok,
+        "diff": diff, "baseline": baseline, "base": (diff or {}).get("ref"),
         "sources": src, "org_caps": {k: v for k, v in caps.items() if k != "_source"},
         "org_caps_source": caps.get("_source"),
     }
@@ -424,42 +432,6 @@ def allowed_depths(caps: dict) -> list:
     return depths
 
 
-def allowed_models(caps: dict) -> list:
-    return [m for m in MODELS if m not in GATED_MODELS or caps.get(f"allow_{m}") is not False]
-
-
-def read_model_ok(root: Path, model: str) -> dict | None:
-    """The user's Rule 8 OK for this model, if fresh: {at, expires, source}."""
-    data = _read_json(root / MODEL_OK_REL)
-    grants = data.get("grants") if isinstance(data, dict) else None
-    g = grants.get(model) if isinstance(grants, dict) else None
-    if not isinstance(g, dict):
-        return None
-    try:
-        at, exp = float(g["at"]), float(g["expires"])
-    except (KeyError, TypeError, ValueError):
-        return None
-    now = time.time()
-    if not (at - 5 <= now < exp) or exp - at > MODEL_OK_TTL_SEC + 5:
-        return None
-    return {"model": model, "at": int(at), "expires": int(exp), "source": str(g.get("source") or "")}
-
-
-def consume_model_ok(root: Path, model: str) -> None:
-    """One OK, one run: drop this model's grant once the run has started."""
-    path = root / MODEL_OK_REL
-    data = _read_json(path)
-    if not isinstance(data, dict) or not isinstance(data.get("grants"), dict):
-        return
-    data["grants"].pop(model, None)
-    if data["grants"]:
-        tmp = path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
-        os.replace(tmp, path)
-    else:
-        path.unlink(missing_ok=True)
-
-
 def check_run_dir(run_dir: Path, root: Path) -> None:
     """Skill rule: a new directory outside the target. Never the home dir or an ancestor."""
     if _inside(run_dir, root):
@@ -473,14 +445,58 @@ def check_run_dir(run_dir: Path, root: Path) -> None:
         raise SettingsError(f"output {run_dir} already has files; the skill needs a new folder")
 
 
+def model_tier(model: str) -> str:
+    """premium (Opus/Fable, Rule 8), standard (Sonnet) or other (Haiku, GPT, Gemini…)."""
+    name = model.lower()
+    if any(m in name for m in PREMIUM_MARKERS):
+        return "premium"
+    return "standard" if "sonnet" in name else "other"
+
+
+def _cost_key(model: str) -> str | None:
+    name = model.lower()
+    return next((k for k in USD_PER_AGENT if k in name), None)
+
+
 def estimate(settings: dict) -> dict:
-    agents = settings["budget"]
-    usd = agents * USD_PER_AGENT[settings["model"]]
-    minutes = agents * MIN_PER_AGENT[settings["model"]]
+    agents, model = settings["budget"], settings["model"]
+    key = _cost_key(model)
+    if key is None:
+        return {"usd_low": None, "usd_high": None, "minutes_low": None, "minutes_high": None,
+                "basis": f"{agents} agents on {model}; cost not measured for this model "
+                         f"(Raven measured Sonnet only)"}
+    usd = agents * USD_PER_AGENT[key]
+    minutes = agents * MIN_PER_AGENT[key]
     return {"usd_low": round(usd * 0.6, 2), "usd_high": round(usd * 1.5, 2),
             "minutes_low": max(1, int(minutes * 0.6)), "minutes_high": max(2, int(minutes * 1.5)),
-            "basis": f"{agents} agents × ${USD_PER_AGENT[settings['model']]:.2f}/agent ({settings['model']}) "
+            "basis": f"{agents} agents × ${USD_PER_AGENT[key]:.2f}/agent ({key}"
+                     + ("" if key == "sonnet" else ", reference only") + ") "
                      f"+ 1 model-check call (cents); estimate, not billed"}
+
+
+def premium_confirmed(root: Path, model: str) -> str | None:
+    """None when an Opus/Fable session model has its Rule 8 OK, else the reason.
+
+    The OK is a dry-run briefing for the same model within 30 min, then a go
+    ahead (.raven/.push-approved, written by the push-approve hook) newer than
+    that briefing and within its 1 h TTL.
+    """
+    data = _read_json(root / CONFIRM_REL)
+    now = time.time()
+    if not isinstance(data, dict) or data.get("model") != model:
+        return f"run `start --session-model {model} --dry-run` first and show that briefing"
+    briefed = data.get("briefed_at")
+    if not isinstance(briefed, (int, float)) or now - briefed > CONFIRM_TTL_SEC:
+        return "the briefing is older than 30 min; run the dry run again"
+    try:
+        approved = (root / APPROVAL_REL).stat().st_mtime
+    except OSError:
+        return "no go ahead after the briefing (on hosts without the push-approve hook, Opus/Fable cannot be confirmed)"
+    if approved <= briefed:
+        return "the go ahead is older than the briefing; the user must type go ahead again after it"
+    if now - approved > APPROVAL_TTL_SEC:
+        return "the go ahead has expired (1 h)"
+    return None
 
 
 # ── marker ───────────────────────────────────────────────────────────────────
@@ -526,21 +542,24 @@ def briefing(settings: dict, root: Path, started: bool, marker: dict | None = No
            + (" (capped)" if settings['diff'].get('importers_capped') else "") if settings.get("diff") else "")
         + f"): {shown or '—'}"
         + (" · partial coverage" if settings["partial"] else ""),
-        f"- COST: ≈ ${est['usd_low']}–{est['usd_high']}, ≈ {est['minutes_low']}–{est['minutes_high']} min "
-        f"({est['basis']}).",
+        (f"- COST: ≈ ${est['usd_low']}–{est['usd_high']}, ≈ {est['minutes_low']}–{est['minutes_high']} min "
+         f"({est['basis']})." if est["usd_low"] is not None else f"- COST: not measured ({est['basis']})."),
+        *([f"- MODEL: {settings['model']} (the session's own model; Sonnet was not available). "
+           + ("Opus/Fable tier (Rule 8): nothing starts until the user types go ahead after this briefing; "
+              "an earlier go ahead does not count."
+              if settings.get("model_tier") == "premium" else
+              "Raven tuned and measured this audit on Sonnet; findings and cost may differ.")]
+          if settings.get("model_source") == "session" else []),
         *([f"- BASELINE: reuses architecture.md and coverage-ledger.json from {settings['baseline']} "
             "(the latest complete full run) as prior recon."] if settings.get("baseline") else
           ["- BASELINE: no complete full run ingested yet; recon starts fresh."] if settings.get("diff") else []),
-        *([f"- MODEL OK (Rule 8): {settings['model']}, typed by the user at "
-            f"{time.strftime('%H:%M', time.localtime(settings['model_ok']['at']))}; "
-            + ("used up by this run." if started else
-               f"valid until {time.strftime('%H:%M', time.localtime(settings['model_ok']['expires']))}, "
-               "used up when the run starts.")] if settings.get("model_ok") else []),
-        (f"- MODEL CHECK: {settings.get('preflight') or 'not recorded'} "
+        ("- MODEL CHECK: not needed (the agents run on the session's own model)."
+         if settings.get("model_source") == "session" else
+         f"- MODEL CHECK: {settings.get('preflight') or 'not recorded'} "
          f"(one tiny {settings['model']} agent call before start)."
          if started else
          f"- MODEL CHECK: after your go-ahead and before start, one tiny {settings['model']} agent call "
-         "checks this account can use the model (a few cents). If it fails, nothing starts and you pick again."),
+         "checks this account can use the model (a few cents). If it fails, nothing starts."),
         "- HOW: six phases (recon → hunting → validation → findings.json → re-verify → reports). "
         "Source is read only; code is never edited. Target code runs only in an OS sandbox; "
         "without one the run is source-only and execution-dependent claims become needs_validation.",
@@ -618,23 +637,6 @@ def node_status() -> tuple:
                             "through audit_run.py validate (same validator code)")
 
 
-def cmd_grant(args) -> int:
-    """For hosts without Raven's hooks: the user types this in their own terminal.
-    On Claude Code push-gate denies it to the model (Rule 8)."""
-    root = project_root()
-    path = root / MODEL_OK_REL
-    data = _read_json(path)
-    grants = data.get("grants") if isinstance(data, dict) and isinstance(data.get("grants"), dict) else {}
-    now = int(time.time())
-    grants[args.model] = {"at": now, "expires": now + MODEL_OK_TTL_SEC, "source": "terminal"}
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps({"schema": 1, "grants": grants}, indent=2) + "\n", encoding="utf-8")
-    os.replace(tmp, path)
-    print(f"raven-audit: {args.model} OK recorded (Rule 8): one run, valid 10 min")
-    return 0
-
-
 def cmd_node_check(_args) -> int:
     """Informational for setup: never fails."""
     status, ver, msg = node_status()
@@ -689,6 +691,12 @@ def cmd_start(args) -> int:
         print(f"✋ raven-audit: {exc}", file=sys.stderr)
         return 2
     settings["preflight"] = args.preflight  # informational: the engine cannot check it
+    premium = settings["model_source"] == "session" and settings["model_tier"] == "premium"
+    if premium and not args.dry_run:
+        why = premium_confirmed(root, settings["model"])
+        if why:
+            print(f"✋ raven-audit: {settings['model']} is Opus/Fable (Rule 8): {why}.", file=sys.stderr)
+            return 2
     active = read_marker(root)
     if active and not args.dry_run:
         print(f"✋ raven-audit: a run is already active ({active.get('run_dir')}). "
@@ -705,14 +713,18 @@ def cmd_start(args) -> int:
             "skill_dir": str(SKILL_DIR), "skill_commit": skill_commit(),
             "settings": {k: settings[k] for k in ("depth", "budget", "model", "scope_kind",
                                                   "scope_paths", "excluded_paths", "partial",
-                                                  "diff", "baseline", "base", "model_ok",
-                                                  "preflight")},
+                                                  "diff", "baseline", "base",
+                                                  "preflight", "model_source", "model_tier")},
             "sources": settings["sources"], "estimate": estimate(settings),
             "started_at": int(now), "expires_at": int(now + MARKER_TTL_SEC),
         }
         write_marker(root, marker)
-        if settings["model"] in GATED_MODELS:
-            consume_model_ok(root, settings["model"])
+        if premium:
+            (root / CONFIRM_REL).unlink(missing_ok=True)  # one OK, one run
+    elif premium:
+        cf = root / CONFIRM_REL
+        cf.parent.mkdir(parents=True, exist_ok=True)
+        cf.write_text(json.dumps({"model": settings["model"], "briefed_at": time.time()}), encoding="utf-8")
     if args.json:
         print(json.dumps({"settings": settings, "estimate": estimate(settings),
                           "marker": marker, "dry_run": args.dry_run}, indent=2))
@@ -761,7 +773,7 @@ def build_options(args, root: Path) -> dict:
     """
     cfg, caps = project_cfg(root), org_caps(root)
     cap = caps.get("max_budget") if isinstance(caps.get("max_budget"), int) else None
-    depths, models = allowed_depths(caps), allowed_models(caps)
+    depths = allowed_depths(caps)
     files = _scope_files(root)
     diff_files = None
     if getattr(args, "pr", False) or getattr(args, "commit", None):
@@ -772,9 +784,8 @@ def build_options(args, root: Path) -> dict:
         "scope": bool(getattr(args, "path", None) or getattr(args, "repo", False) or diff_files is not None),
         "depth": getattr(args, "depth", None) or cfg.get("depth"),
         "budget": getattr(args, "budget", None) or cfg.get("budget"),
-        "model": getattr(args, "model", None) or cfg.get("model"),
     }
-    model = given["model"] if given["model"] in models else "sonnet"
+    model = DEFAULT_MODEL  # every audit agent runs on Sonnet: no model question
     target_n = len(diff_files) if diff_files is not None else len(files)
     rec_depth = "quick" if target_n <= SMALL_TARGET_FILES else DEFAULT_DEPTH
     if rec_depth not in depths and depths:
@@ -860,25 +871,9 @@ def build_options(args, root: Path) -> dict:
         else:
             auto["budget"] = "default"
 
-    if not given["model"]:
-        opts = [_opt("Sonnet", f"Default tier. {_usd(depth, preset_budget(depth, 'default', cap), 'sonnet')} "
-                     f"at {depth}.", ["--model", "sonnet"], recommended=True)]
-        for m, blurb in (("opus", "About 4-5x the cost"), ("fable", "Most capable; about 9x the cost")):
-            if m in models:
-                opts.append(_opt(m.capitalize(), f"{blurb}: {_usd(depth, preset_budget(depth, 'default', cap), m)} "
-                                 f"at {depth}. Rule 8: picking it here is not the OK; you will be asked "
-                                 f"to type `use {m}`.", ["--model", m]))
-        if len(opts) >= 2:
-            ask.append({"key": "model", "header": "Model", "multiSelect": False,
-                        "question": "Which model should run the audit agents?", "options": opts})
-        else:
-            auto["model"] = "sonnet"
-            notes.append("opus and fable are not allowed by org caps; sonnet is used")
-
     start_args = []
     for key, val in auto.items():
-        start_args += {"scope": ["--repo"], "depth": [val], "budget": ["--budget", val],
-                       "model": ["--model", val]}[key]
+        start_args += {"scope": ["--repo"], "depth": [val], "budget": ["--budget", val]}[key]
     return {"ask": ask[:4], "auto": auto, "notes": notes, "start_args": start_args,
             "files_in_repo_scope": len(files),
             "files_in_diff_scope": len(diff_files) if diff_files is not None else None, "org_caps": {k: v for k, v in caps.items() if k != "_source"},
@@ -915,14 +910,9 @@ def cmd_set(args) -> int:
         if key == "depth" and val not in DEPTHS:
             print(f"✋ raven-audit: depth must be one of {', '.join(DEPTHS)}", file=sys.stderr)
             return 2
-        if key == "model":
-            if val in GATED_MODELS:
-                print(f"✋ raven-audit: {val} is never a saved default (Rule 8); pass --model {val} per run",
-                      file=sys.stderr)
-                return 2
-            if val not in MODELS:
-                print(f"✋ raven-audit: model must be one of {', '.join(MODELS)}", file=sys.stderr)
-                return 2
+        if key == "model" and val not in MODELS:
+            print("✋ raven-audit: every audit agent runs on Sonnet; model can only be sonnet", file=sys.stderr)
+            return 2
         if key == "budget":
             if val not in BUDGET_PRESETS:
                 if not val.isdigit() or int(val) < min(MIN_BUDGET.values()):
@@ -1064,6 +1054,7 @@ def build_row(root: Path, run_dir: Path, marker: dict | None, abandoned: bool) -
             "base": settings.get("base"), "diff": settings.get("diff"),
             "baseline": _home_rel(Path(settings["baseline"])) if settings.get("baseline") else None,
             "sources": (marker or {}).get("sources"), "preflight": settings.get("preflight"),
+            "model_source": settings.get("model_source"), "model_tier": settings.get("model_tier"),
         },
         "partial": bool(settings.get("partial", True)) or s["run_status"] != "complete",
         "run_status": s["run_status"] or "unknown", "incomplete_reason": s["incomplete_reason"],
@@ -1231,7 +1222,7 @@ def _settings_args(sp) -> None:
     sp.add_argument("--commit", metavar="SHA", help="files changed in one commit plus their importers (partial)")
     sp.add_argument("--base", help="base branch for --pr (default: origin/HEAD, else main/master)")
     sp.add_argument("--budget", type=_budget_arg, help="max agent invocations, or lean|default|thorough")
-    sp.add_argument("--model", choices=MODELS)
+    sp.add_argument("--model", choices=MODELS, help="sonnet only (every audit agent runs on Sonnet)")
     sp.add_argument("--out", help="run folder outside the repo")
 
 
@@ -1243,6 +1234,8 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--dry-run", action="store_true", help="print the briefing; write nothing")
     s.add_argument("--preflight", choices=("ok", "skipped"),
                    help="informational: the command's model check result (not verified here)")
+    s.add_argument("--session-model", metavar="NAME",
+                   help="fallback: run the agents on the session's own model (Opus/Fable need a fresh OK)")
     s.add_argument("--json", action="store_true")
     s.set_defaults(func=cmd_start)
     o = sub.add_parser("options", help="JSON: the questions still to ask, valid choices only")
@@ -1264,9 +1257,6 @@ def build_parser() -> argparse.ArgumentParser:
     ig.set_defaults(func=cmd_ingest)
     st = sub.add_parser("stop", help="end the active run")
     st.set_defaults(func=cmd_stop)
-    gr = sub.add_parser("grant", help="the user's own Rule 8 OK, typed in their terminal")
-    gr.add_argument("model", choices=GATED_MODELS)
-    gr.set_defaults(func=cmd_grant)
     nc = sub.add_parser("node-check", help="setup: is Node there, and do the validators run directly?")
     nc.set_defaults(func=cmd_node_check)
     v = sub.add_parser("validate", help="run a vendored validator read-only")

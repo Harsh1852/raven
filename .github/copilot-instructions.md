@@ -14,3 +14,5 @@ Do **not** lead with `bash scripts/raven-python.sh` as the only path.
 Print `🔀 Router`, `💰`, `educate=`, `expected=`, then `session=` and `Intent: plan|debug|direct`.
 
 Educate guided: briefing (WHAT/HOW/files) then wait for go ahead before any write.
+
+**Security audit** (only when the user asks for a full audit / "raven audit"): follow `scripts/security/raven-audit.md` (in the Raven repo: `commands/raven-audit.md`) step by step. It costs real money: briefing, then STOP until go ahead. Agents run on Sonnet, else on this session's own model; Opus/Fable need a go ahead typed after that model's briefing. Results: run `python3 scripts/security/audit_run.py ingest --pending` yourself at the end (no Stop hook here).

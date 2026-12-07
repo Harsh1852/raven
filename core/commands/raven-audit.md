@@ -1,7 +1,7 @@
 ---
 name: raven-audit
 description: Full security audit of this repo with the vendored Cloudflare security-audit skill (six phases, many agents, billed). Use only when the user explicitly asks for a full audit or pen test.
-argument-hint: "[quick|standard|deep] [--repo | --path P... | --pr [--base B] | --commit SHA] [--budget N|lean|default|thorough] [--model sonnet|opus|fable] [--out DIR]"
+argument-hint: "[quick|standard|deep] [--repo | --path P... | --pr [--base B] | --commit SHA] [--budget N|lean|default|thorough] [--out DIR]"
 ---
 
 # /raven-audit
@@ -12,12 +12,19 @@ resolved by `scripts/security/audit_run.py`. It costs real money: never start it
 the user's typed go-ahead.
 
 `RUN` below means `python3 <engine>`, where `<engine>` is the first of these that exists:
-`scripts/security/audit_run.py` (the Raven repo), `.claude/scripts/security/audit_run.py`
+`scripts/security/audit_run.py` (the Raven repo, or another IDE set up by `install-host.sh`), `.claude/scripts/security/audit_run.py`
 (project install), `~/.claude/scripts/security/audit_run.py` (global install),
 `${CLAUDE_PLUGIN_ROOT}/scripts/security/audit_run.py` (plugin). If none exists, say
 `/raven-audit is not installed here (no audit_run.py)` and stop.
 Other subcommands: `RUN status` (active run), `RUN last` (counts from the latest run),
-`RUN set depth=quick budget=lean` (project defaults; opus and fable are never saved defaults).
+`RUN set depth=quick budget=lean` (project defaults).
+Every audit agent runs on **Sonnet** by default; `--model` accepts only `sonnet`. Only when
+Sonnet is not available (step 4) do the agents run on the session's own model
+(`--session-model`): Opus/Fable need a fresh typed go-ahead (Rule 8); any other model
+(Haiku, GPT, Gemini…) proceeds with a note that Raven measured the audit on Sonnet only.
+Other IDEs (Cursor, Codex, Windsurf…) follow this same file; where a step names a Claude
+tool, use the host's equivalent. A host with no sub-agent (delegation) tool cannot run
+the skill as written: say so and stop.
 
 ## Steps
 
@@ -34,30 +41,31 @@ Other subcommands: `RUN status` (active run), `RUN last` (counts from the latest
      (`1. label — description`), ask the user to reply with numbers, and wait.
    - Build the arguments: `$ARGUMENTS` + `start_args` + the chosen options' `args`. An
      `Other` answer to the scope question is a folder: `--path <their text>`.
-   - Opus / Fable (Rule 8): never pick them yourself, and a click in the question is not the
-     OK. When the arguments name `--model opus` or `--model fable`, ask the user to send a
-     message that starts with `use opus` (or `use fable`) and wait. Their message is
-     recorded by the `push-approve.py` hook (`.raven/state/model-ok.json`, 10 min, one run).
-     Never write that file or run `RUN grant` yourself: push-gate denies both.
 
 3. **Briefing (writes nothing):** run `RUN start <arguments> --dry-run`.
-   - Exit 2: show the `✋ raven-audit:` line, re-ask that one setting, repeat. If it asks
-     for `use opus` / `use fable`, wait for that message (or a different model choice).
+   - Exit 2: show the `✋ raven-audit:` line, re-ask that one setting, repeat.
    - Print the briefing as it is. **STOP and wait.** Only a typed `go ahead` / `approved` /
      `proceed` starts the run (Educate). A click in the question tool is not a prompt, so
      it never reaches `push-approve.py` and never counts as the go-ahead.
 
 4. **Model check (after the go-ahead, before `start`):** launch **one** agent with
-   `model: <the chosen model>` and the prompt `Reply with the single word OK. Do not use
-   any tools.` Do it for every model, Sonnet included. It costs a few cents and does not
-   use up the Rule 8 OK (only `start` does).
+   `model: sonnet` and the prompt `Reply with the single word OK. Do not use any tools.`
+   It costs a few cents.
    - It replies: go to step 5 with `--preflight ok`.
-   - It errors: retry once. Still failing → say `✋ raven-audit: <model> is not available to
-     this account: <error>` and do **not** run `start`. Run `RUN options <arguments without
-     --model>` and ask its model question (other allowed models, Sonnet first). Never
-     switch models yourself (Rule 6). The new model gets a new briefing (step 3) and a
-     new go-ahead; Opus / Fable also need their own `use …` message.
-   - This host's agent tool cannot pick a model: say so and use `--preflight skipped`.
+   - It errors: retry once. Still failing → say `✋ raven-audit: Sonnet is not available to
+     this account: <error>`, then use the fallback below.
+   - This host's agent tool cannot pick a model (most non-Claude IDEs): say so and use the
+     fallback below.
+   - **Fallback — the session's own model.** Name the model this session runs on (exactly,
+     e.g. `claude-haiku-5-5`, `gpt-5`); unsure → ask the user, never guess. Run
+     `RUN start <arguments> --session-model <name> --dry-run` and print the briefing.
+     - Opus or Fable (Rule 8): **STOP.** The earlier go-ahead does not count; only a
+       go-ahead typed after this briefing does. `start` refuses without it (and on hosts
+       without the push-approve hook it cannot be given: suggest switching the session
+       to Sonnet or a lower model).
+     - Any other model: say it in one line (Raven measured quality and cost on Sonnet only)
+       and go on; no new go-ahead is needed.
+     - In step 5 add `--session-model <name> --preflight skipped`.
 
 5. **Start:** run `RUN start <arguments> --preflight ok|skipped --json` with the same
    arguments. It writes the run folder and the marker `.raven/state/audit-run.json` (4 h).
@@ -74,13 +82,15 @@ Other subcommands: `RUN status` (active run), `RUN last` (counts from the latest
      files plus the files that import or call them. If `marker.settings.baseline` is set,
      give the reconnaissance agents its `architecture.md` and `coverage-ledger.json` as
      prior recon (read-only, outside the run folder); still write this run's own copies.
-   - Model: launch every delegated agent with `model: marker.settings.model`.
+   - Model: launch every delegated agent with `model: sonnet`. With
+     `marker.settings.model_source: "session"`, launch them on the session's own model
+     (`marker.settings.model`; a host that cannot pick a model does this anyway).
 
 7. **During the run:**
    - A delegated agent fails because the model is unavailable (limit, quota, plan): do
      not switch models. Record `run_status: "incomplete"` with that reason in
      `run-metadata.json`, run `RUN stop`, report the run as partial, and suggest running
-     again with another model.
+     again later.
    - Write only inside `marker.run_dir`. Never edit repo source. Run target code only in
      an OS sandbox the skill accepts; otherwise source-only (`needs_validation`).
    - Validators: run `node <skill_dir>/validate-findings.cjs <run_dir>/findings.json` and

@@ -102,19 +102,45 @@ class TestAuditSignals(unittest.TestCase):
     def setUpClass(cls):
         cls.m = _load()
 
-    def test_audit_asks_score_complex(self):
+    def _tier(self, prompt):
+        score, reasons = self.m._score_signal(prompt, "")
+        tier = "COMPLEX" if score >= 6 else "MEDIUM" if score >= 3 else "SIMPLE"
+        return tier, reasons
+
+    def test_full_audit_asks_score_complex(self):
         for prompt in ("security audit this codebase", "audit this repo", "pentest the api",
                        "pen test the login flow", "list vulnerabilities in scripts/guards",
-                       "threat model the uploader", "what is wrong — audit and return a report"):
-            score, reasons = self.m._score_signal(prompt, "")
-            self.assertGreaterEqual(score, 6, (prompt, reasons))
+                       "threat model the uploader", "do a full security review",
+                       "audit the whole project"):
+            tier, reasons = self._tier(prompt)
+            self.assertEqual(tier, "COMPLEX", (prompt, reasons))
             self.assertTrue(any(r.startswith("audit_signal:") for r in reasons), (prompt, reasons))
+
+    def test_lighter_audit_asks_are_medium_not_complex(self):
+        for prompt in ("audit this function", "what is wrong — audit and return a report",
+                       "is there a vulnerability here?", "any vulns?", "audited it yesterday, ok?"):
+            tier, reasons = self._tier(prompt)
+            self.assertEqual(tier, "MEDIUM", (prompt, reasons))
+            self.assertTrue(any(r.startswith("audit_mention:") for r in reasons), (prompt, reasons))
+            self.assertFalse(any(r.startswith("audit_signal:") for r in reasons), (prompt, reasons))
+
+    def test_lighter_audit_asks_keep_other_signals(self):
+        # A mention is a floor, not a cap: other signals still lift the tier.
+        tier, reasons = self._tier("audit the auth token handling and compare approaches")
+        self.assertEqual(tier, "COMPLEX", reasons)
 
     def test_audit_log_words_do_not_trigger(self):
         for prompt in ("show me the audit log", "tail the audit logs", "what is in the audit trail",
                        "open the audit folder"):
             _, reasons = self.m._score_signal(prompt, "")
-            self.assertFalse(any(r.startswith("audit_signal:") for r in reasons), (prompt, reasons))
+            self.assertFalse(any(r.startswith(("audit_signal:", "audit_mention:")) for r in reasons),
+                             (prompt, reasons))
+
+    def test_package_manager_audit_is_tooling(self):
+        for prompt in ("run npm audit", "fix the npm audit warnings", "pip audit output", "cargo audit"):
+            _, reasons = self.m._score_signal(prompt, "")
+            self.assertFalse(any(r.startswith(("audit_signal:", "audit_mention:")) for r in reasons),
+                             (prompt, reasons))
 
 
 if __name__ == "__main__":

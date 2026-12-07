@@ -13,9 +13,6 @@ Precedence (mutually exclusive with architect-router — no double-fire):
   5. Change-to-existing-code verb (fix/update/modify...) + brownfield → Andie-jr
   6. Everything else (plain prompt, no symptom) → silent. Andie is not force-loaded.
 
-Full security audit / pen test / threat model asks add a visible audit hint
-(never silent, never a force): on their own, or appended to an Andie offer.
-
 Prompt intent is the signal for 4-6 — repo state only qualifies rule 5.
 Mid-session escalation to Andie when a bug turns out architectural is
 Andie-jr's skill-level handoff contract.
@@ -145,22 +142,6 @@ _EXISTING_CODE_CHANGE = re.compile(
     r"troubleshoot|investigate)\b", re.IGNORECASE)
 
 
-# Full-audit intent: the three security skills overlap, so triage names which
-# one owns a full audit instead of leaving the choice unstated (Rule 6).
-_AUDIT_INTENT = re.compile(
-    r"\b(?:security\s+audit\w*|pen-?\s?test\w*|threat[\s-]+model\w*|"
-    r"(?:find|hunt|list)\s+(?:\w+\s+){0,2}vulnerabilit(?:y|ies)|"
-    r"(?:full|comprehensive|end-to-end|complete)\s+(?:security\s+)?(?:review|audit)|"
-    r"audit\s+(?:the\s+|this\s+|my\s+|our\s+)?(?:whole\s+|entire\s+)?"
-    r"(?:codebase|code\s*base|repo|repository|project|app|service|code))\b",
-    re.IGNORECASE)
-
-
-def is_audit_request(prompt: str) -> bool:
-    """True for a full security audit / pen test / threat model ask."""
-    return bool(prompt and _AUDIT_INTENT.search(prompt))
-
-
 def classify(prompt: str) -> Optional[str]:
     """Return 'andie-jr' for issue/existing-code prompts, 'andie' for
     ideation/planning prompts, None when triage should stay silent
@@ -219,33 +200,14 @@ def main() -> None:
 
     # Deterministic routing by repo state
     routed_to = classify(prompt)
-    audit = is_audit_request(prompt)
     if routed_to == "andie-jr":
-        _emit_andie_jr(audit=audit)
+        _emit_andie_jr()
     elif routed_to == "andie":
-        _emit_andie(audit=audit)
-    elif audit:
-        _emit_audit_hint()
+        _emit_andie()
     # else: None → data question, or architect-router owns it (no emission)
 
 
-AUDIT_HINT = (
-    "[RAVEN AUDIT HINT] Full security audit / pen test asked. Offer `/raven-audit`: "
-    "it runs the `security-audit` skill (vendored, Cloudflare, MIT) in full mode; "
-    "`raven-security` is the quick PR/file review and `security-specialist` the Q&A "
-    "persona. Do not run the six phases ad hoc: `/raven-audit` prints the depth, "
-    "budget and cost briefing, then waits for a typed go ahead.\n"
-)
-AUDIT_TOAST = "🪶 Raven → /raven-audit · full audit asked · security-audit skill, briefing + go ahead first"
-
-
-def _emit_audit_hint() -> None:
-    """Audit ask with no Andie route: visible hint only (no offer, no force)."""
-    _emit(AUDIT_HINT, AUDIT_TOAST)
-    log_overhead("triage-router", AUDIT_HINT)
-
-
-def _emit_andie_jr(reason: str = "issue/existing-code prompt detected", audit: bool = False) -> None:
+def _emit_andie_jr(reason: str = "issue/existing-code prompt detected") -> None:
     """Emit [ANDIE-JR REQUIRED] injection + user-visible toaster."""
     emission = (
         "[ANDIE-JR RECOMMENDED] Issue or existing-code work detected. Load "
@@ -254,10 +216,7 @@ def _emit_andie_jr(reason: str = "issue/existing-code prompt detected", audit: b
         "continue without it. Wait. Do not pick. A bare 1 or 2 is not a choice.\n"
     )
     save_andie_offer("andie-jr", reason)
-    toast = f"🪶 Raven → andie-jr · {reason} · debug flow: triage → root cause → fix"
-    if audit:
-        emission, toast = emission + AUDIT_HINT, toast + " | " + AUDIT_TOAST
-    _emit(emission, toast)
+    _emit(emission, f"🪶 Raven → andie-jr · {reason} · debug flow: triage → root cause → fix")
     log_overhead("triage-router", emission)
 
 
@@ -271,7 +230,7 @@ def _emit_load_now(skill: str = "andie") -> None:
     log_overhead("triage-router", emission)
 
 
-def _emit_andie(reason: str = "ideation/planning prompt detected", audit: bool = False) -> None:
+def _emit_andie(reason: str = "ideation/planning prompt detected") -> None:
     """Emit [ANDIE REQUIRED] injection + user-visible toaster."""
     emission = (
         "[ANDIE RECOMMENDED] Ideation/planning prompt detected. Andie is not "
@@ -280,10 +239,7 @@ def _emit_andie(reason: str = "ideation/planning prompt detected", audit: bool =
         "A bare 1 or 2 is not a choice.\n"
     )
     save_andie_offer("andie", reason)
-    toast = f"🪶 Raven → andie · {reason} · planning flow: problem → angles → plan"
-    if audit:
-        emission, toast = emission + AUDIT_HINT, toast + " | " + AUDIT_TOAST
-    _emit(emission, toast)
+    _emit(emission, f"🪶 Raven → andie · {reason} · planning flow: problem → angles → plan")
     log_overhead("triage-router", emission)
 
 

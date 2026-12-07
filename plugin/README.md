@@ -1,4 +1,4 @@
-# Raven Plugin — v6.2.0
+# Raven Plugin — v6.1.4
 
 **One current plugin.** File: `raven-plugin-v6.1.4.zip` (built by `bash plugin/make-plugin.sh`, ideally from a clean clone so uncommitted skills are not packed). The previous zip in this folder is `raven-plugin-v6.1.3_old.zip`. Do not install from an `_old` zip.
 

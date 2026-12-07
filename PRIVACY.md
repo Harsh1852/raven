@@ -30,7 +30,7 @@ Raven optionally calls two external services:
 
 **PyPI Safety DB** — used for CVE tier-1 checks. Sends library names and versions only. No authentication required.
 
-**Your Claude host** — `/raven-audit` is an agent run like any other Claude Code session: the files in its scope are read by the model you chose (Sonnet or Opus) through your own Claude account, under that provider's terms. Raven adds no other recipient.
+**Your Claude host** — `/raven-audit` is an agent run like any other Claude Code session: the files in its scope are read by Sonnet through your own Claude account, under that provider's terms. With the session-model fallback, or in another IDE, they are read by that session's model (for example GPT or Gemini) through your account with that provider, under its terms. Raven adds no other recipient.
 
 ---
 

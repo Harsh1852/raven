@@ -65,17 +65,13 @@ class AuditRunCase(unittest.TestCase):
     def marker(self):
         return json.loads((self.proj / ".raven" / "state" / "audit-run.json").read_text(encoding="utf-8"))
 
-    def ok_file(self):
-        return self.proj / ".raven" / "state" / "model-ok.json"
-
-    def grant(self, model, source="prompt", age=0):
-        """What push-approve.py writes when the user types `use <model>`."""
-        path = self.ok_file()
-        path.parent.mkdir(parents=True, exist_ok=True)
-        data = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {"schema": 1, "grants": {}}
-        now = int(time.time()) - age
-        data["grants"][model] = {"at": now, "expires": now + 600, "source": source}
-        path.write_text(json.dumps(data), encoding="utf-8")
+    def rejected(self, *argv):
+        """argparse refuses the call (exit 2) before the engine runs."""
+        with redirect_stderr(io.StringIO()) as err:
+            with self.assertRaises(SystemExit) as cm:
+                self.run_cli(*argv)
+        self.assertEqual(cm.exception.code, 2, argv)
+        return err.getvalue()
 
 
 class TestSettings(AuditRunCase):
@@ -110,18 +106,13 @@ class TestSettings(AuditRunCase):
     def test_org_caps_refuse_not_lower(self):
         org = self.proj / ".raven" / "manifest.org.json"
         org.parent.mkdir(parents=True)
-        org.write_text(json.dumps({"security_audit": {"max_budget": 30, "depths": ["quick", "standard"],
-                                                      "allow_opus": False}}), encoding="utf-8")
+        org.write_text(json.dumps({"security_audit": {"max_budget": 30, "depths": ["quick", "standard"]}}), encoding="utf-8")
         code, _, err = self.run_cli("start", "standard", "--out", self.out(), "--dry-run")
         self.assertEqual(code, 2)
         self.assertIn("org cap 30", err)
         code, _, err = self.run_cli("start", "deep", "--budget", "20", "--out", self.out(), "--dry-run")
         self.assertEqual(code, 2)
         self.assertIn("not allowed by org caps", err)
-        self.grant("opus")
-        code, _, err = self.run_cli("start", "quick", "--model", "opus", "--out", self.out(), "--dry-run")
-        self.assertEqual(code, 2)
-        self.assertIn("opus is not allowed", err)
         code, _, _ = self.run_cli("start", "quick", "--out", self.out(), "--dry-run")
         self.assertEqual(code, 0)
 
@@ -129,22 +120,6 @@ class TestSettings(AuditRunCase):
         code, _, err = self.run_cli("start", "quick", "--budget", "5", "--out", self.out(), "--dry-run")
         self.assertEqual(code, 2)
         self.assertIn("cannot fund quick", err)
-
-    def test_opus_and_fable_need_the_users_typed_ok(self):
-        for model in ("opus", "fable"):
-            code, _, err = self.run_cli("start", "quick", "--model", model, "--out", self.out(), "--dry-run")
-            self.assertEqual(code, 2, model)
-            self.assertIn("Rule 8", err)
-            self.assertIn(f"use {model}", err)
-        self.grant("opus")
-        code, out, err = self.run_cli("start", "quick", "--model", "opus", "--out", self.out(), "--dry-run", "--json")
-        self.assertEqual(code, 0, err)
-        s = json.loads(out)["settings"]
-        self.assertEqual(s["model"], "opus")
-        self.assertEqual(s["model_ok"]["source"], "prompt")
-        self.assertTrue(self.ok_file().is_file(), "a dry run must not use up the OK")
-        code, _, err = self.run_cli("start", "quick", "--model", "fable", "--out", self.out(), "--dry-run")
-        self.assertEqual(code, 2, "an Opus OK does not cover Fable")
 
     def test_preflight_is_recorded_not_gated(self):
         code, out, err = self.run_cli("start", "quick", "--out", self.out(1), "--dry-run", "--json")
@@ -167,47 +142,89 @@ class TestSettings(AuditRunCase):
         self.assertEqual(code, 0, err)
         self.assertIsNone(self.marker()["settings"]["preflight"])
 
-    def test_sonnet_needs_no_ok(self):
+    def test_audit_runs_on_sonnet_only(self):
+        """Option A: no model choice. Sonnet is accepted; anything else is refused."""
         code, out, err = self.run_cli("start", "quick", "--model", "sonnet", "--out", self.out(), "--dry-run", "--json")
         self.assertEqual(code, 0, err)
-        self.assertIsNone(json.loads(out)["settings"]["model_ok"])
-
-    def test_ok_is_used_up_by_one_real_start(self):
-        self.grant("opus")
-        self.grant("fable")
-        code, _, err = self.run_cli("start", "quick", "--model", "fable", "--repo", "--out", self.out(1))
-        self.assertEqual(code, 0, err)
-        self.assertEqual(self.marker()["settings"]["model_ok"]["model"], "fable")
-        grants = json.loads(self.ok_file().read_text(encoding="utf-8"))["grants"]
-        self.assertEqual(list(grants), ["opus"])  # the other model's OK is kept
-        self.run_cli("stop")
-        code, _, _ = self.run_cli("start", "quick", "--model", "fable", "--repo", "--out", self.out(2), "--dry-run")
-        self.assertEqual(code, 2)
-        self.run_cli("start", "quick", "--model", "opus", "--repo", "--out", self.out(3))
-        self.assertFalse(self.ok_file().exists(), "file removed once no OK is left")
-
-    def test_stale_or_forged_ok_is_refused(self):
-        now = time.time()
-        for g in ({"at": now - 700, "expires": now - 100},          # expired
-                  {"at": now - 10, "expires": now + 7 * 86400},     # longer than 10 min
-                  {"at": now + 600, "expires": now + 1000},         # from the future
-                  {"at": "x", "expires": now + 60},
-                  "yes"):
-            with self.subTest(g=g):
-                self.ok_file().parent.mkdir(parents=True, exist_ok=True)
-                self.ok_file().write_text(json.dumps({"schema": 1, "grants": {"opus": g}}), encoding="utf-8")
-                code, _, _ = self.run_cli("start", "quick", "--model", "opus", "--out", self.out(), "--dry-run")
-                self.assertEqual(code, 2)
-
-    def test_grant_command_writes_a_terminal_ok(self):
-        code, out, _ = self.run_cli("grant", "fable")
-        self.assertEqual(code, 0)
-        self.assertIn("fable OK recorded", out)
-        self.assertEqual(self.ar.read_model_ok(self.proj, "fable")["source"], "terminal")
-        self.assertIsNone(self.ar.read_model_ok(self.proj, "opus"))
+        s = json.loads(out)["settings"]
+        self.assertEqual(s["model"], "sonnet")
+        self.assertNotIn("model_ok", s)
+        for model in ("opus", "fable", "haiku"):
+            self.rejected("start", "quick", "--model", model, "--out", self.out(), "--dry-run")
+            self.rejected("options", "--model", model)
         with redirect_stderr(io.StringIO()):
             with self.assertRaises(SystemExit):
-                self.run_cli("grant", "sonnet")
+                self.run_cli("grant", "opus")  # the Rule 8 grant command is gone
+        cfg = self.proj / ".raven" / "audit.json"
+        cfg.parent.mkdir(parents=True, exist_ok=True)
+        cfg.write_text(json.dumps({"model": "opus"}), encoding="utf-8")  # an old saved default
+        code, _, err = self.run_cli("start", "quick", "--repo", "--out", self.out(), "--dry-run")
+        self.assertEqual(code, 2)
+        self.assertIn("runs on Sonnet", err)
+        code, _, err = self.run_cli("start", "quick", "--repo", "--out", self.out())
+        self.assertEqual(code, 2, "a real start is refused too")
+        self.assertFalse((self.proj / ".raven" / "state" / "audit-run.json").exists())
+
+    def test_session_model_fallback_lower_and_other_models_proceed(self):
+        for name, measured in (("claude-haiku-5-5", False), ("gpt-5", False), ("claude-sonnet-5-5", True)):
+            code, out, err = self.run_cli("start", "quick", "--session-model", name, "--out", self.out(), "--dry-run", "--json")
+            self.assertEqual(code, 0, err)
+            data = json.loads(out)
+            self.assertEqual((data["settings"]["model"], data["settings"]["model_source"]), (name, "session"))
+            self.assertEqual(data["estimate"]["usd_low"] is not None, measured, name)
+        code, out, err = self.run_cli("start", "quick", "--session-model", "gpt-5", "--out", self.out())
+        self.assertEqual(code, 0, err)
+        self.assertIn("not measured", out)
+        self.assertIn("gpt-5 (the session's own model", out)
+        s = self.marker()["settings"]
+        self.assertEqual((s["model"], s["model_source"], s["model_tier"]), ("gpt-5", "session", "other"))
+
+    def test_session_model_conflicts_and_bad_names(self):
+        code, _, err = self.run_cli("start", "--model", "sonnet", "--session-model", "gpt-5", "--out", self.out(), "--dry-run")
+        self.assertEqual(code, 2)
+        self.assertIn("not both", err)
+        self.rejected("start", "--session-model", "-opus", "--dry-run")  # argparse: not a value
+        for bad in ("a b", "x;rm", "", "m" * 65):
+            code, _, _ = self.run_cli("start", "--session-model", bad, "--out", self.out(), "--dry-run")
+            self.assertEqual(code, 2, bad)
+
+    def test_premium_session_model_needs_a_go_ahead_after_its_briefing(self):
+        confirm = self.proj / ".raven" / "state" / "audit-confirm.json"
+        approved = self.proj / ".raven" / ".push-approved"
+        model = "claude-opus-5-5"
+        code, _, err = self.run_cli("start", "quick", "--session-model", model, "--out", self.out())
+        self.assertEqual(code, 2)
+        self.assertIn("dry-run", err)
+        approved.parent.mkdir(parents=True, exist_ok=True)
+        approved.write_text("ok", encoding="utf-8")
+        os.utime(approved, (time.time() - 60, time.time() - 60))  # a go-ahead from before the briefing
+        code, out, _ = self.run_cli("start", "quick", "--session-model", model, "--out", self.out(), "--dry-run")
+        self.assertEqual(code, 0)
+        self.assertIn("Rule 8", out)
+        self.assertEqual(json.loads(confirm.read_text(encoding="utf-8"))["model"], model)
+        code, _, err = self.run_cli("start", "quick", "--session-model", model, "--out", self.out())
+        self.assertEqual(code, 2, "an earlier go-ahead does not count")
+        self.assertIn("older than the briefing", err)
+        code, _, err = self.run_cli("start", "quick", "--session-model", "claude-fable-5-2", "--out", self.out())
+        self.assertEqual(code, 2, "the OK is for the briefed model only")
+        os.utime(approved, None)  # the user types go ahead now
+        bumped = time.time() + 2
+        os.utime(approved, (bumped, bumped))
+        code, _, err = self.run_cli("start", "quick", "--session-model", model, "--out", self.out())
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.marker()["settings"]["model_tier"], "premium")
+        self.assertFalse(confirm.exists(), "one OK, one run")
+
+    def test_premium_briefing_expires(self):
+        model = "claude-fable-5-2"
+        self.run_cli("start", "quick", "--session-model", model, "--out", self.out(), "--dry-run")
+        confirm = self.proj / ".raven" / "state" / "audit-confirm.json"
+        confirm.write_text(json.dumps({"model": model, "briefed_at": time.time() - 31 * 60}), encoding="utf-8")
+        approved = self.proj / ".raven" / ".push-approved"
+        approved.write_text("ok", encoding="utf-8")
+        code, _, err = self.run_cli("start", "quick", "--session-model", model, "--out", self.out())
+        self.assertEqual(code, 2)
+        self.assertIn("older than 30 min", err)
 
     def test_out_inside_repo_or_used_refused(self):
         code, _, err = self.run_cli("start", "--out", str(self.proj / "audit"), "--dry-run")
@@ -281,9 +298,9 @@ class TestOptions(AuditRunCase):
         q = next((q for q in data["ask"] if q["key"] == key), None)
         return [o["label"] for o in q["options"]] if q else None
 
-    def test_bare_command_asks_four_questions_shaped_for_ask_user_question(self):
+    def test_bare_command_asks_three_questions_shaped_for_ask_user_question(self):
         data = self.options()
-        self.assertEqual([q["key"] for q in data["ask"]], ["scope", "depth", "budget", "model"])
+        self.assertEqual([q["key"] for q in data["ask"]], ["scope", "depth", "budget"])  # no model question
         for q in data["ask"]:
             self.assertLessEqual(len(q["header"]), 12)
             self.assertTrue(q["question"].endswith("?"))
@@ -297,23 +314,19 @@ class TestOptions(AuditRunCase):
     def test_fully_specified_command_asks_nothing(self):
         data = self.options("quick", "--repo", "--budget", "default", "--model", "sonnet")
         self.assertEqual(data["ask"], [])
-        data = self.options("deep", "--path", "src", "--budget", "40", "--model", "opus")
+        data = self.options("deep", "--path", "src", "--budget", "40")
         self.assertEqual(data["ask"], [])
 
     def test_saved_defaults_are_not_asked(self):
         self.assertEqual(self.run_cli("set", "depth=quick", "budget=lean")[0], 0)
         keys = [q["key"] for q in self.options()["ask"]]
-        self.assertEqual(keys, ["scope", "model"])
+        self.assertEqual(keys, ["scope"])
 
     def test_org_caps_hide_choices(self):
-        self.caps(depths=["quick", "standard"], allow_opus=False, max_budget=30)
+        self.caps(depths=["quick", "standard"], max_budget=30)
         data = self.options()
         self.assertNotIn("Deep", " ".join(self.labels(data, "depth")))
-        self.assertIn("Fable", " ".join(self.labels(data, "model")))
-        self.caps(depths=["quick", "standard"], allow_opus=False, allow_fable=False, max_budget=30)
-        data = self.options()
-        self.assertIsNone(self.labels(data, "model"))  # only sonnet left → not asked
-        self.assertEqual(data["auto"]["model"], "sonnet")
+        self.assertIsNone(self.labels(data, "model"))  # never asked: Sonnet only
         for o in next(q for q in data["ask"] if q["key"] == "budget")["options"]:
             nums = [int(n) for n in re.findall(r"(?:quick|standard|deep) (\d+)", o["description"])]
             self.assertTrue(nums and max(nums) <= 30, o)
@@ -325,9 +338,8 @@ class TestOptions(AuditRunCase):
         self.assertIn("quick", data["start_args"])
 
     def test_start_rejects_what_options_does_not_offer(self):
-        self.caps(depths=["quick", "standard"], allow_opus=False, max_budget=30)
-        for argv in (("deep",), ("standard", "--budget", "31"), ("quick", "--model", "opus"), ("quick", "--model", "fable"),
-                     ("quick", "--budget", "4")):
+        self.caps(depths=["quick", "standard"], max_budget=30)
+        for argv in (("deep",), ("standard", "--budget", "31"), ("quick", "--budget", "4")):
             code, _, err = self.run_cli("start", *argv, "--repo", "--out", self.out(), "--dry-run")
             self.assertEqual(code, 2, (argv, err))
         code, out, _ = self.run_cli("start", "standard", "--budget", "thorough", "--repo",
@@ -342,22 +354,15 @@ class TestOptions(AuditRunCase):
         code, out, err = self.run_cli("start", *argv, "--out", self.out(), "--dry-run", "--json")
         self.assertEqual(code, 0, err)
 
-    def test_set_refuses_opus_and_bad_values(self):
+    def test_set_refuses_non_sonnet_and_bad_values(self):
         self.assertEqual(self.run_cli("set", "model=opus")[0], 2)
         self.assertEqual(self.run_cli("set", "model=fable")[0], 2)
+        self.assertEqual(self.run_cli("set", "model=haiku")[0], 2)
+        self.assertEqual(self.run_cli("set", "model=sonnet")[0], 0)
         self.assertEqual(self.run_cli("set", "depth=huge")[0], 2)
         self.assertEqual(self.run_cli("set", "budget=2")[0], 2)
         self.assertEqual(self.run_cli("set", "color=red")[0], 2)
         self.assertEqual(self.run_cli("set", "budget=thorough")[0], 0)
-
-    def test_opus_from_saved_config_is_refused(self):
-        cfg = self.proj / ".raven" / "audit.json"
-        cfg.parent.mkdir(parents=True, exist_ok=True)
-        cfg.write_text(json.dumps({"model": "opus"}), encoding="utf-8")
-        self.grant("opus")  # even with an OK, a saved default never picks Opus
-        code, _, err = self.run_cli("start", "quick", "--repo", "--out", self.out(), "--dry-run")
-        self.assertEqual(code, 2)
-        self.assertIn("saved default", err)
 
     def test_status_and_last(self):
         self.assertIn("no active run", self.run_cli("status")[1])

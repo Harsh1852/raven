@@ -43,6 +43,14 @@ if [[ -d "$ROOT/scripts" ]]; then
   cp -R "$ROOT/scripts/." "$TARGET/scripts/"
   echo "  $TARGET/scripts/ (engine)"
 fi
+# Security audit on any IDE: audit_run.py finds the skill at <its root>/skills/,
+# and the rules files point at the command next to the engine.
+if [[ -f "$ROOT/skills/security-audit/SKILL.md" ]]; then
+  mkdir -p "$TARGET/skills/security-audit"
+  cp -R "$ROOT/skills/security-audit/." "$TARGET/skills/security-audit/"
+  echo "  $TARGET/skills/security-audit/ (vendored, unedited)"
+fi
+[[ -f "$ROOT/commands/raven-audit.md" ]] && copy "$ROOT/commands/raven-audit.md" "$TARGET/scripts/security/raven-audit.md"
 # Version stamp: the banner and router read raven-core/VERSION. Without it an
 # installed project falls back to a stale number. Always refreshed on install.
 if [[ -f "$ROOT/VERSION" ]]; then

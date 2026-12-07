@@ -5,9 +5,9 @@ adds an entry here (newest first), and must pass `scripts/check-version-consiste
 (CI: `raven-version-consistency-check`). Historical changelogs in `docs/` are
 never rewritten — this file is the roll-up index.
 
-## v6.2.0 — 2026-12-04 — Cloudflare security-audit skill, vendored
+## Unreleased — Cloudflare security-audit skill, vendored
 
-Minor on 6.1.4. Adds a deep, on-demand audit beside Raven's always-on shallow guards.
+Not a release: the version stays 6.1.4. Adds a deep, on-demand audit beside Raven's always-on shallow guards.
 
 - `skills/security-audit/`: the 20 files of
   [cloudflare/security-audit-skill](https://github.com/cloudflare/security-audit-skill)
@@ -20,23 +20,23 @@ Minor on 6.1.4. Adds a deep, on-demand audit beside Raven's always-on shallow gu
   `security-specialist` (persona Q&A) and `security-audit` (full audit on explicit
   request). `raven-security` hands full audits off and maps severities
   critical/high → P1, medium → P2, low/informational → P3.
-- Routing: "security audit", "audit", "pentest", "pen test", "vulnerabilities" and
-  "threat model" are COMPLEX signals in `model-router.py` (before, "security audit this
-  codebase" scored SIMPLE, which forces a Haiku subagent under Rule 8). "audit log /
-  trail" stays out. `triage-router.py` shows a visible `security-audit` hint for full
-  audit asks instead of staying silent.
+- Routing: in `model-router.py`, full-audit asks ("security audit", "pentest", "pen test",
+  "threat model", "audit the repo", "full security review") are COMPLEX, and any other
+  "audit" / "vulnerability" ask is at least MEDIUM (before, "security audit this codebase"
+  scored SIMPLE, which forces a Haiku subagent under Rule 8). "audit log / trail" and
+  `npm audit`-style commands stay out. `triage-router.py` is unchanged: no audit hint, the
+  model decides whether to offer `/raven-audit`.
 - `/raven-audit` (`commands/raven-audit.md`) + `scripts/security/audit_run.py` (stdlib):
   `start [depth] --path --budget --model --out` resolves options → `.raven/audit.json` →
   org caps (`manifest.org.json` `security_audit`) → defaults (quick 15 / standard 50 /
   deep 120 agents, Sonnet, `~/security-audit-skill/<repo>/run-N`, repo minus mirrors and
   docs). `--dry-run` prints the Educate briefing and writes nothing; after `go ahead`,
-  `start` writes the run folder and `.raven/state/audit-run.json` (4 h). Opus needs
-  `--confirm-opus` (Rule 8). `stop` ends the run. `validate findings|ledger` runs the
+  `start` writes the run folder and `.raven/state/audit-run.json` (4 h). `stop` ends the run. `validate findings|ledger` runs the
   vendored validators read-only on Windows, whose Node lacks `O_NOFOLLOW`.
-- Interactive: `audit_run.py options` returns the missing questions (scope, depth, budget,
-  model; ≤ 4, 2–4 valid choices each, recommended first, cost estimate) and the command asks
+- Interactive: `audit_run.py options` returns the missing questions (scope, depth, budget;
+  2–4 valid choices each, recommended first, cost estimate) and the command asks
   them with `AskUserQuestion` (numbered list elsewhere). Org-capped choices are hidden;
-  `start` refuses the same values. `set` saves project defaults (never opus), `status` and
+  `start` refuses the same values. `set` saves project defaults, `status` and
   `last` print the active run and counts from the latest run. The go-ahead stays typed.
 - Gates honour the marker: `route-gate.py` accepts it in place of the 600 s router stamp;
   `push-gate.py` allows run-folder writes, `mkdir` there and `node <skill>/validate-*.cjs`
@@ -67,18 +67,23 @@ Minor on 6.1.4. Adds a deep, on-demand audit beside Raven's always-on shallow gu
   always exit 0) says `direct`, `wrapper` (Windows Node without `O_NOFOLLOW`) or
   `missing`; `setup/sr-06-verify.sh` and `raven-setup.ps1` print it as information,
   never an error, and `sr-06` checks the installed skill and engine.
-- Rule 8 OK for Opus and Fable is typed, never clicked: `/raven-audit` offers Sonnet,
-  Opus and Fable; Opus or Fable needs a message that starts with `use opus` /
-  `use fable`. `push-approve.py` records it in `.raven/state/model-ok.json` (one model,
-  10 min); `audit_run.py start` requires a fresh one and uses it up (one OK, one run).
-  `--confirm-opus` is gone. `push-gate.py` denies the model any write to that file and
-  `audit_run.py grant` (the user's own terminal command for hosts without hooks), in
-  every mode. Org caps gain `allow_fable`. Fable estimate: 2x Opus by list price
-  ($8/$40 vs $4/$20 per MTok), not measured.
+- Sonnet by default: every `/raven-audit` agent runs on Sonnet. There is no model
+  question; `--model` and `set model=` accept only `sonnet` (`push-approve.py` is
+  unchanged from 6.1.4).
+- Session-model fallback: when the Sonnet check fails or the host cannot pick a model,
+  `start --session-model NAME` runs the session's model after a new briefing. Opus/Fable
+  (Rule 8): `start` needs `.raven/.push-approved` newer than that dry-run briefing
+  (`.raven/state/audit-confirm.json`, 30 min, one run). Other models proceed; cost says
+  "not measured" unless the name is Sonnet/Opus/Fable. push-gate denies model writes to
+  both files in every mode.
+- Other IDEs: `plugin/install-host.sh` copies `skills/security-audit/` and the command to
+  `scripts/security/raven-audit.md`; AGENTS.md, AGENTS.override.md, GEMINI.md, replit.md,
+  `.agents/agents.md` and the Cursor, Windsurf, VS Code and Copilot rules each get one
+  line pointing full-audit asks at it.
 - Model check before a `/raven-audit` run: after the go-ahead the command launches one
-  agent on the chosen model (`Reply with the single word OK`, a few cents), Sonnet
-  included, retrying once. If it fails, `start` is not run (so a Rule 8 OK is not used up)
-  and the user picks another allowed model; no silent switch (Rule 6). `start --preflight
+  Sonnet agent (`Reply with the single word OK`, a few cents), retrying once. If it
+  fails, the user sees the error and the session-model fallback applies; never a
+  silent switch (Rule 6). `start --preflight
   ok|skipped` goes into the marker and the ingested row, information only. A model that
   fails mid-run: the run is recorded incomplete, stopped and reported partial. Not known:
   whether Claude Code falls back to another model without an error when one is unavailable.

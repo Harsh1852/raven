@@ -11,7 +11,7 @@ from PIL import Image
 
 ROOT = Path(__file__).resolve().parents[2]
 OUT = ROOT / "directory" / "raven"
-VERSION = "6.2.0"
+VERSION = "6.1.4"
 # Not instruction-only: security-audit needs its Node validators and report
 # schema, which this *.md-only copy would drop. It ships in the full install only.
 SKIP_SKILLS = {"security-audit"}

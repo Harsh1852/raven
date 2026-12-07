@@ -1,4 +1,4 @@
-# CLAUDE.md — Raven Discipline Engine v6.2.0
+# CLAUDE.md — Raven Discipline Engine v6.1.4
 
 > **This file is the contract.** Claude reads this on every turn. The rules below are not aspirational — they are how Claude must behave in this project.
 
@@ -103,8 +103,7 @@ requires the same loop; off is still that JSON, not a missing hook.
 4. **Confirmation (max 150 words, bullets)** — what changed.
 5. **Reset** — any later message that is not approval clears `.push-approved`.
 
-Rule 8 for `/raven-audit`: a message that starts with `use opus` / `use fable` is the OK for one run
-(`.raven/state/model-ok.json`, 10 min). Only `push-approve.py` writes it; `push-gate.py` denies the model.
+`/raven-audit` runs every agent on Sonnet. If Sonnet is unavailable it falls back to the session model; an Opus/Fable session needs a go ahead typed after that briefing (Rule 8). The model never writes `.push-approved`.
 
 Turn **off**: user says `educate off` or `Lucky` (persists until `educate on`).
 Read-only Bash always passes — including `python3 … --status`, `python3 -m unittest`,
@@ -312,4 +311,4 @@ python3 scripts/ops/install-claudemd.py --source path/to/new/CLAUDE.md --target 
 
 ---
 
-*Raven v6.2.0 — MIT — github.com/giggsoinc/raven*
+*Raven v6.1.4 — MIT — github.com/giggsoinc/raven*

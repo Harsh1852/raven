@@ -29,3 +29,5 @@ Do **not** invent architecture (injectSteps vs Claude hooks) to cover a failed s
 Recommend tiers come from `.raven/boot.json` host `antigravity` (`gemini-flash` / `gemini-pro`). Never apply Claude model ids on this host.
 
 `applied=true` only if this session model already matches `recommend`, or you actually switched/spawned to it.
+
+**Security audit** (only when the user asks for a full audit / "raven audit"): follow `scripts/security/raven-audit.md` (in the Raven repo: `commands/raven-audit.md`) step by step. It costs real money: briefing, then STOP until go ahead. Agents run on Sonnet, else on this session's own model; Opus/Fable need a go ahead typed after that model's briefing. Results: run `python3 scripts/security/audit_run.py ingest --pending` yourself at the end (no Stop hook here).

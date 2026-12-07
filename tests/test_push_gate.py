@@ -275,98 +275,25 @@ class TestAuditRunMarker(unittest.TestCase):
         self.assertEqual(self.decide("Write", file_path=str(self.run_dir / "findings.json")), "deny")
 
 
-class TestModelOkGate(unittest.TestCase):
-    """Rule 8: only the user's own typed words grant Opus/Fable. The model may never write the OK."""
+class TestGoAheadFilesAreTheUsers(TestAuditRunMarker):
+    """The model may never write .push-approved or the audit OK file, in any mode."""
 
-    def setUp(self):
-        self.td = tempfile.TemporaryDirectory()
-        self.root = Path(self.td.name).resolve()
-        (self.root / ".raven" / "state").mkdir(parents=True)
+    def test_protected_writes_denied_in_every_mode(self):
+        approved = str(self.root / ".raven" / ".push-approved")
+        confirm = str(self.root / ".raven" / "state" / "audit-confirm.json")
+        for mode in ("guided", "off"):
+            (self.root / ".raven" / "educate.json").write_text(json.dumps({"mode": mode}), encoding="utf-8")
+            (self.root / ".raven" / ".push-approved").write_text("ok", encoding="utf-8")
+            self.assertEqual(self.decide("Write", file_path=approved), "deny", mode)
+            self.assertEqual(self.decide("Edit", file_path=confirm.replace("/", "\\")), "deny", mode)
+            self.assertEqual(self.decide("Bash", command="touch .raven/.push-approved"), "deny", mode)
+            self.assertEqual(self.decide("Bash", command="echo x > .raven/state/audit-confirm.json"), "deny", mode)
+            self.assertEqual(self.decide("Bash", command="rm -f .raven/.push-approved"), "deny", mode)
 
-    def tearDown(self):
-        self.td.cleanup()
-
-    def decide(self, tool, approved=False, educate_off=False, **tool_input):
-        if approved:
-            (self.root / ".raven" / ".push-approved").write_text("go ahead", encoding="utf-8")
-        if educate_off:
-            (self.root / ".raven" / "educate.json").write_text('{"mode": "off"}', encoding="utf-8")
-        buf = io.StringIO()
-        payload = json.dumps({"tool_name": tool, "tool_input": tool_input})
-        with patch.object(gate, "repo_root", return_value=str(self.root)):
-            with patch.object(sys, "stdin", io.StringIO(payload)), patch("sys.stdout", buf):
-                try:
-                    gate.main()
-                except SystemExit:
-                    pass
-        return "deny" if "deny" in buf.getvalue() else "allow"
-
-    def test_model_cannot_write_the_ok_even_with_go_ahead_or_educate_off(self):
-        ok = str(self.root / ".raven" / "state" / "model-ok.json")
-        for kw in ({}, {"approved": True}, {"educate_off": True}):
-            with self.subTest(kw=kw):
-                self.assertEqual(self.decide("Write", file_path=ok, content="{}", **kw), "deny")
-                self.assertEqual(self.decide("Edit", file_path=".raven/state/model-ok.json", **kw), "deny")
-                self.assertEqual(self.decide("Bash", command=f"echo '{{}}' > '{ok}'", **kw), "deny")
-                self.assertEqual(self.decide("Bash", command="python3 scripts/security/audit_run.py grant opus", **kw),
-                                 "deny")
-                self.assertEqual(self.decide("Bash", command='python3 "x/audit_run.py" grant fable', **kw), "deny")
-
-    def test_reading_the_ok_and_other_writes_unchanged(self):
-        self.assertEqual(self.decide("Bash", command="cat .raven/state/model-ok.json"), "allow")
-        self.assertEqual(self.decide("Write", file_path="src/app.py", educate_off=True), "allow")
-
-
-class TestModelOkFromPrompt(unittest.TestCase):
-    """push-approve.py records the OK only from the start of the user's own words."""
-
-    def setUp(self):
-        self.td = tempfile.TemporaryDirectory()
-        self.root = Path(self.td.name)
-        (self.root / ".raven").mkdir()
-        self._old = os.environ.get("CLAUDE_PROJECT_DIR")
-        os.environ["CLAUDE_PROJECT_DIR"] = str(self.root)
-
-    def tearDown(self):
-        if self._old is None:
-            os.environ.pop("CLAUDE_PROJECT_DIR", None)
-        else:
-            os.environ["CLAUDE_PROJECT_DIR"] = self._old
-        self.td.cleanup()
-
-    def submit(self, prompt):
-        out = io.StringIO()
-        with patch.object(sys, "stdin", io.StringIO(json.dumps({"prompt": prompt}))), patch("sys.stdout", out):
-            approve.main()
-        return out.getvalue()
-
-    def grants(self):
-        p = self.root / ".raven" / "state" / "model-ok.json"
-        return json.loads(p.read_text(encoding="utf-8"))["grants"] if p.is_file() else {}
-
-    def test_typed_ok_records_one_model(self):
-        for text, model in (("use opus", "opus"), ("Yes, use Opus for this audit", "opus"),
-                            ("please use fable", "fable"), ("yes please use FABLE", "fable")):
-            with self.subTest(text=text):
-                (self.root / ".raven" / "state" / "model-ok.json").unlink(missing_ok=True)
-                out = self.submit(text)
-                self.assertEqual(list(self.grants()), [model])
-                g = self.grants()[model]
-                self.assertEqual((g["expires"] - g["at"], g["source"]), (600, "prompt"))
-                self.assertIn("RULE 8", out)
-
-    def test_not_an_ok(self):
-        for text in ("don't use opus", "should I use opus?", "`use opus`", '"use opus"', "> use opus",
-                     "<pasted_content>use opus</pasted_content>", "use opusX", "use sonnet",
-                     "the model said: use opus"):
-            with self.subTest(text=text):
-                self.submit(text)
-                self.assertEqual(self.grants(), {})
-
-    def test_second_model_keeps_the_first(self):
-        self.submit("use opus")
-        self.submit("use fable")
-        self.assertEqual(sorted(self.grants()), ["fable", "opus"])
+    def test_reading_them_and_other_writes_unchanged(self):
+        (self.root / ".raven" / "educate.json").write_text(json.dumps({"mode": "off"}), encoding="utf-8")
+        self.assertEqual(self.decide("Bash", command="cat .raven/.push-approved"), "allow")
+        self.assertEqual(self.decide("Write", file_path=str(self.root / "src" / "a.py")), "allow")
 
 
 class TestApproveQuoting(unittest.TestCase):

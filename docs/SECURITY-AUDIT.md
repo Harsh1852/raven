@@ -15,9 +15,9 @@ open-source [`security-audit`](https://github.com/cloudflare/security-audit-skil
 
 ## Flow
 
-1. `/raven-audit [quick|standard|deep] [--repo | --path P... | --pr [--base B] | --commit SHA] [--budget N|lean|default|thorough] [--model sonnet|opus|fable] [--out DIR]`
-2. Missing settings: `audit_run.py options …` returns JSON for at most 4 questions (scope,
-   depth, budget, model) with only valid choices, a recommended pick and a cost estimate
+1. `/raven-audit [quick|standard|deep] [--repo | --path P... | --pr [--base B] | --commit SHA] [--budget N|lean|default|thorough] [--out DIR]`
+2. Missing settings: `audit_run.py options …` returns JSON for at most 3 questions (scope,
+   depth, budget) with only valid choices, a recommended pick and a cost estimate
    each. The model asks them with `AskUserQuestion` (2–4 options each); hosts without it
    get a numbered list. Settings given as options or saved in `.raven/audit.json` are not
    asked, so a fully specified command asks nothing. Choices above an org cap are hidden;
@@ -26,25 +26,49 @@ open-source [`security-audit`](https://github.com/cloudflare/security-audit-skil
    model, cost and time estimate, files written). Nothing is written.
 4. You type `go ahead` — typed, because an answer in the question tool is not a prompt and
    never reaches `push-approve.py`.
-5. **Model check:** the command launches one agent on the chosen model (`Reply with the
-   single word OK`, no tools, a few cents), Sonnet included, retrying once. If it still
-   fails (plan, admin limit, quota, a provider alias not set up), nothing starts: you see
-   the error and pick another allowed model, then get a new briefing and give a new
-   go-ahead. The model is never switched for you (Rule 6). The check runs before `start`,
-   so it does not use up a Rule 8 OK. `audit_run.py start … --preflight ok|skipped` then
+5. **Model check:** the command launches one Sonnet agent (`Reply with the single word
+   OK`, no tools, a few cents), retrying once. If it still fails (plan, admin limit, quota,
+   a provider alias not set up), you see the error and the command falls back to the
+   session's own model (below). It never switches silently (Rule 6).
+   **Fallback (`--session-model NAME`):** used when Sonnet fails or the host's agent tool
+   cannot pick a model (most non-Claude IDEs). The model names the session model and runs
+   `start --session-model NAME --dry-run`; the briefing says which model runs and that cost
+   and quality were measured on Sonnet only (cost "not measured" for models other than
+   Sonnet/Opus/Fable). Opus or Fable (Rule 8): the dry run records the briefing time in
+   `.raven/state/audit-confirm.json` (30 min), and `start` refuses until
+   `.raven/.push-approved` is newer than that briefing, i.e. the user typed go ahead after
+   it. One OK, one run (the file is removed at start). Any other model (Haiku, GPT,
+   Gemini…) proceeds. The marker and the audit row record `model_source` and `model_tier`.
+   `audit_run.py start … --preflight ok|skipped` then
    creates the run folder and the marker `.raven/state/audit-run.json`; `preflight` is
    stored in the marker and the ingested row as information only (the engine cannot
    verify it). A host whose agent tool cannot pick a model passes `skipped`.
 6. The model reads the skill and runs all six phases in full audit mode with those settings.
    If an agent later fails because the model became unavailable (rate limit, quota), the
    run is recorded `incomplete`, stopped and reported as partial, with a suggestion to run
-   again on another model. No automatic switch.
+   again later. No automatic switch.
 7. `audit_run.py stop` ends the run; `last` prints counts from the latest run folder
    (verdicts, confirmed severities; never titles or traces). `status` shows the active run.
 8. The `Stop` hook runs `audit_run.py ingest --pending` at the end of every turn. It is a
    no-op unless the marker's run is finished (`run_status` complete or incomplete), stopped
    or expired, and it ingests each run once (`.raven/state/audit-ingested.json`). Hosts
    without a Stop hook: `audit_run.py ingest --pending` by hand, or `ingest --run DIR`.
+
+## Other IDEs (Cursor, Codex, Windsurf, Copilot, Gemini, Replit, AntiGravity)
+
+They have no slash commands, no plugin skills and no hooks. `plugin/install-host.sh`
+copies the vendored skill to `skills/security-audit/` (where `audit_run.py` looks for it)
+and the command to `scripts/security/raven-audit.md`. Each host rules file has one line:
+on a full-audit ask, follow that file. The same steps run; differences:
+
+- No `AskUserQuestion`: the questions are a numbered list.
+- No push-approve hook: the go-ahead is the model waiting (as for every Educate write
+  there), so an Opus/Fable fallback cannot be confirmed and `start` refuses it. Other
+  models, including GPT and Gemini, proceed.
+- Most agent tools cannot pick a model per agent: the fallback runs on the session model.
+- No sub-agent tool at all: the skill cannot run as written; the command says so and stops.
+- No Stop hook: the model runs `audit_run.py ingest --pending` at the end.
+- No PreToolUse: push-gate does not run, so run-folder and repo writes are not gated.
 
 ## Results in Raven
 
@@ -58,8 +82,10 @@ open-source [`security-audit`](https://github.com/cloudflare/security-audit-skil
 Without an OS sandbox (Windows) every finding stays `needs_validation`, so no P1 alert fires;
 the row still records the counts.
 
-The skill is guidance-only unless loaded this way; `raven-security` and the triage router
-point full-audit asks at `/raven-audit` (Rule 6), and audit asks tier COMPLEX, never Haiku.
+The skill is guidance-only unless loaded this way. No hook suggests `/raven-audit`: the
+model decides from the skill descriptions, and `raven-security` points full-audit asks at it.
+In `model-router.py`, full-audit asks tier COMPLEX and other audit or vulnerability asks
+tier at least MEDIUM, so none goes to Haiku.
 
 ## Settings
 
@@ -69,7 +95,7 @@ Precedence: **options → `.raven/audit.json` → org caps → defaults.**
 |---|---|---|
 | depth | `standard` (the skill's default) | `quick` · `standard` · `deep` |
 | budget | quick 15 · standard 50 · deep 120 | the skill's max agent invocations, or a preset: `lean` ×0.6, `default`, `thorough` ×1.6 (an org cap limits a preset and the option says so); minimum 6 (quick) / 7 |
-| model | `sonnet` | `opus` and `fable` need the user's typed OK (Rule 8): a message that starts with `use opus` / `use fable`. `push-approve.py` records it in `.raven/state/model-ok.json` (10 min, one model, used up by `start`); a click in the question is not the OK; neither is ever a saved default. Hosts without Raven's hooks: the user types `audit_run.py grant opus` in their own terminal |
+| model | `sonnet` | every audit agent runs on Sonnet. There is no model question; `--model` and `set model=` accept only `sonnet`. Only `start --session-model NAME` (the fallback in step 5) runs another model, for that run only |
 | out | `~/security-audit-skill/<repo>/run-N` | must be a new folder outside the repo |
 | scope | whole repo minus `core/`, `plugin/`, `raven-core/`, `.claude/scripts/`, `.claude/skills/`, `directory/`, `docs/`, top-level `*.md` | `--path` (repeatable) for a scoped run; scoped and quick runs are partial |
 | diff scope | — | `--pr` (`git diff --name-only origin/<base>...HEAD`; `--base`, default `origin/HEAD`, else `main`/`master`) or `--commit SHA`: the changed files that still exist, minus the excludes above, plus up to 40 in-scope source files that import a changed module or name a changed file's path. Always partial. `options` offers **This PR** and **Last commit** with file counts and a cost estimate, and hides each when its diff is empty |
@@ -81,7 +107,7 @@ Precedence: **options → `.raven/audit.json` → org caps → defaults.**
 `/usr/local/raven/` or `C:\Program Files\Raven\`):
 
 ```json
-{"security_audit": {"max_budget": 50, "depths": ["quick", "standard"], "allow_opus": false, "allow_fable": false}}
+{"security_audit": {"max_budget": 50, "depths": ["quick", "standard"]}}
 ```
 
 A value above a cap is refused with the reason, never silently lowered.
@@ -95,9 +121,9 @@ needs the go-ahead. It expires after 4 hours (or at `stop`).
 |---|---|---|
 | `route-gate.py` | Bash/Write denied once the 600 s router stamp is stale | marker stands in for the stamp (sub-agents never refresh it) |
 | `push-gate.py` | writes need `go ahead` (1 h) | writes inside the run folder, `mkdir` there, and `node <skill>/validate-*.cjs <file>` pass; **repo writes still need go ahead** |
+| `push-gate.py` (go-ahead files) | the model may never write, edit or remove `.raven/.push-approved` or `.raven/state/audit-confirm.json`, in any Educate mode | same |
 | `raven-skill-gate.py` | gates repo paths | paths outside the project root are never gated |
 | Model check (step 5) | not a hook: the Agent tool is outside the PreToolUse matcher (`Write\|Edit\|MultiEdit\|NotebookEdit\|Bash`), so no Raven gate sees the check call | same |
-| `push-gate.py` (Rule 8) | in every mode, Lucky and educate off included: denies any Write/Edit to `model-ok.json`, any mutating Bash that names it, and `audit_run.py grant` | same |
 
 push-gate ignores a marker whose run folder is inside the repo, contains it, is the home
 folder or a near-root path, or that lives longer than 4 hours. `audit_run.py options`,
@@ -133,9 +159,8 @@ Measured 2026-12-04:
 | Run | Model | Target | Agents | Time | Cost |
 |---|---|---|---|---|---|
 | quick, budget 15 | Sonnet 5.5 | 8 files, 1.9k lines | 15 | 11 min | $4.66 |
-| standard | Opus 5.5 | ~60 files | ~68 | ~86 min | $105.05 |
+| standard (reference only: `/raven-audit` now runs Sonnet only) | Opus 5.5 | ~60 files | ~68 | ~86 min | $105.05 |
 
-`audit_run.py` estimates $0.35/agent (Sonnet), $1.60/agent (Opus) and $3.20/agent (Fable,
-2× Opus by list price, not measured), shown as a range, plus one model-check call (cents).
+`audit_run.py` estimates $0.35/agent (Sonnet), shown as a range, plus one model-check call (cents).
 Cost grows with target size. The quick trial used its whole budget and left 4 of 11
 candidates unvalidated (`validation_budget_exhausted`): 15 agents is tight.
