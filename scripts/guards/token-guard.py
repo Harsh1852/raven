@@ -1,22 +1,25 @@
 #!/usr/bin/env python3
-# Raven — Token Guard v2.0
-# CORRECT implementation based on actual Claude Code hook capabilities.
+# Raven — Token Guard v2.1
+# Based on what Claude Code hooks can actually do.
 #
 # Hook events do NOT receive token usage data.
 # This script handles TWO triggers:
-#   1. PreCompact event — Claude Code is about to compact context (nearly full)
+#   1. PreCompact event — Claude Code is about to compact the context.
+#      Records the compaction and prints a short fixed instruction on stdout.
+#      Claude Code uses a PreCompact hook's stdout as instructions for the
+#      compaction summary (it is not injected as context). Never blocks.
 #   2. Notification event — surface warnings as macOS notifications
 #
 # Called by:
-#   PreCompact hook → saves session state before compaction
-#   Notification hook → shows desktop toaster warnings
+#   PreCompact hook    → steers the compaction summary, records last_compact
+#   Notification hook  → shows desktop toaster warnings
+#   Stop hook          → no event handler; prints the last compaction, if any
 
 import json, os, sys, subprocess
 from datetime import datetime, timezone
 from pathlib import Path
 
 STATE_FILE  = ".raven/.cache/token-guard-state.json"
-BACKUP_DIR  = ".raven/session-backups"
 
 def safe(fn):
     try: return fn()
@@ -38,74 +41,30 @@ def save_state(state: dict):
 def load_state() -> dict:
     return safe(lambda: json.load(open(STATE_FILE))) or {}
 
+PRECOMPACT_NOTE = (
+    "When you write the compaction summary, keep: the task in progress, the files "
+    "changed, and any open questions or decisions. Project memory is in "
+    ".raven/memory/CARD.md (open questions, live decisions): read it after "
+    "compaction before continuing. Search older notes only if the user asks: "
+    'python3 scripts/memory/memory-search.py "<words>".'
+)
+
+
 def handle_precompact(data: dict):
     """
-    PreCompact fires when Claude Code is about to compact context.
-    This means we're near the token limit.
-    Save session state and warn the developer.
+    PreCompact fires when Claude Code is about to compact the context.
+    Record it and print a fixed instruction for the compaction summary.
+    Fixed text only: nothing from the vault or the session goes in. Never blocks
+    (the caller exits 0; exit 2 would stop the compaction).
     """
-    os.makedirs(BACKUP_DIR, exist_ok=True)
+    trigger = str(data.get("trigger") or "unknown")[:16]
     ts = datetime.now(timezone.utc).strftime("%Y-%m-%d-%H%M")
-    backup_file = f"{BACKUP_DIR}/session-{ts}.md"
-
-    # Build session summary
-    summary_lines = [
-        f"# Session Backup — {ts}",
-        f"## Auto-saved by Raven Token Guard (PreCompact)",
-        f"",
-        f"Context window reached compaction threshold.",
-        f"",
-        f"## Context Being Compacted",
-    ]
-
-    # Include what's about to be compacted if available
-    summary_hint = data.get("summary_hint", "")
-    if summary_hint:
-        summary_lines.append(summary_hint)
-
-    summary_lines += [
-        "",
-        "## Next Steps",
-        "- Review what was being worked on",
-        "- Run /raven-mem to restore context in new session",
-        "- Check git status for uncommitted changes",
-    ]
-
-    # Write backup
-    with open(backup_file, "w") as f:
-        f.write("\n".join(summary_lines))
-
-    # Update state
     state = load_state()
     state["last_compact"] = ts
-    state["last_backup"]  = backup_file
+    state["last_trigger"] = trigger
     save_state(state)
+    print(PRECOMPACT_NOTE)
 
-    # macOS toaster notification
-    notify_macos(
-        "🔴 Raven — Context Nearly Full",
-        "Session compacting. Context saved to .raven/session-backups/",
-        f"Run /raven-mem to preserve session"
-    )
-
-    # Print to stderr — shows in Claude Code terminal
-    print(f"\n{'━'*52}", file=sys.stderr)
-    print(f"  Raven Token Guard — PreCompact", file=sys.stderr)
-    print(f"{'━'*52}", file=sys.stderr)
-    print(f"  🔴 Context window reaching limit", file=sys.stderr)
-    print(f"  Session backup saved: {backup_file}", file=sys.stderr)
-    print(f"  Run /raven-mem to preserve key decisions", file=sys.stderr)
-    print(f"{'━'*52}\n", file=sys.stderr)
-
-    # Return additionalContext to inject into Claude's context
-    output = {
-        "additionalContext": (
-            f"⚠️ RAVEN TOKEN GUARD: Context window is nearly full and about to compact. "
-            f"Session backup saved to {backup_file}. "
-            f"Please run /raven-mem to save key decisions and file changes before context resets."
-        )
-    }
-    print(json.dumps(output))
 
 def handle_notification(data: dict):
     """
@@ -124,6 +83,8 @@ def handle_notification(data: dict):
 
 def main():
     data  = safe(lambda: json.load(sys.stdin)) or {}
+    if not isinstance(data, dict):
+        data = {}
     event = data.get("hook_event_name", os.environ.get("CLAUDE_HOOK_EVENT", ""))
 
     if event == "PreCompact":
@@ -134,8 +95,7 @@ def main():
         # Called directly — check state and advise
         state = load_state()
         if state.get("last_compact"):
-            print(f"Last compact: {state['last_compact']}", file=sys.stderr)
-            print(f"Backup at: {state.get('last_backup','')}", file=sys.stderr)
+            print(f"Last compact: {state['last_compact']} ({state.get('last_trigger', 'unknown')})", file=sys.stderr)
         sys.exit(0)
 
 if __name__ == "__main__":

@@ -497,7 +497,7 @@ Raven wires 9 hooks into Claude Code's lifecycle via `.claude/settings.json`. Th
 | `PreToolUse` Bash | `schema-guard.py` | **Yes** | Stops DROP TABLE / TRUNCATE / DELETE without WHERE before it runs |
 | `PostToolUse` Write/Edit | `secret-scan.py` | No (async warn) | Scans every written file for secrets immediately |
 | `PostToolUse` any | `audit-log.py` | No (async) | Encrypted audit entry for every tool use |
-| `PreCompact` | `token-guard.py` | No | Token budget warnings at 25/50/75/90% |
+| `PreCompact` | `token-guard.py` | No | Records the compaction; prints a fixed instruction that steers the compaction summary (keep open questions and decisions, read `.raven/memory/CARD.md` after). Hooks get no token counts, so there are no budget warnings. |
 | `Stop` | `token-meter-write.py` | No (async) | Per-project tokens/cost → `~/RavenVault/.metrics/` |
 | `Stop` | `obsidian-log.py` | No (async) | Trimmed session note + project hub + index (not full git dumps) |
 | `Stop` | `knowledge-extract.py` | No (async) | Fail-soft concepts/decisions into vault |

@@ -38,6 +38,7 @@ from vault_common import (  # noqa: E402
     write_memory_card,
     maybe_rotate_sessions,
     manifest_project_name,
+    redact_for_write,
 )
 
 MAX_ENTRY_LINES = 80
@@ -199,7 +200,12 @@ def main() -> None:
     if len(elines) > MAX_ENTRY_LINES:
         entry = "\n".join(elines[:MAX_ENTRY_LINES]) + "\n… (trimmed)\n"
 
-    if not note_path.exists():
+    # Mask secrets before anything reaches the vault. None = redaction is
+    # unavailable, so the note is not written (stderr line already printed).
+    masked_entry = redact_for_write(entry, "session note")
+    logged = masked_entry is not None
+
+    if logged and not note_path.exists():
         note_path.write_text(
             f"""---
 type: session
@@ -214,8 +220,9 @@ tags: [session, raven]
 """
         )
 
-    with open(note_path, "a") as f:
-        f.write(entry)
+    if logged:
+        with open(note_path, "a") as f:
+            f.write(masked_entry)
 
     update_hub_recent_session(project, f"sessions/{date}-{project}", timestamp)
     rebuild_index(last_session=f"{date}-{project}", timestamp=timestamp)
@@ -250,7 +257,10 @@ tags: [session, raven]
         except Exception:
             pass
 
-    print(f"✅ Session logged → RavenVault/sessions/{date}-{project}.md")
+    if logged:
+        print(f"✅ Session logged → RavenVault/sessions/{date}-{project}.md")
+    else:
+        print("⚠️ Session note NOT written (secret redaction unavailable)")
     print(f"   Hub: projects/{project}.md · index rebuilt")
 
 

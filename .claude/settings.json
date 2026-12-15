@@ -110,6 +110,19 @@
         ]
       }
     ],
+    "PreCompact": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"${CLAUDE_PROJECT_DIR:-.}/scripts/ops/hook-run.py\" scripts/guards/token-guard.py",
+            "timeout": 10,
+            "async": false
+          }
+        ]
+      }
+    ],
     "Stop": [
       {
         "matcher": "*",

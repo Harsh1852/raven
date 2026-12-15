@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import datetime
+import importlib.util
 import json
 import os
 import pathlib
 import re
+import shutil
 import subprocess
+import sys
 from typing import Optional
 
 VAULT = pathlib.Path.home() / "RavenVault"
@@ -201,19 +204,187 @@ tags: [project, raven]
     return path
 
 
-def update_hub_recent_session(project: str, session_link: str, summary_line: str = "") -> None:
+# ── Hub safety net: snapshot before a lossy rewrite, refuse a big shrink ──────
+# update_hub_recent_session keeps only "- [[sessions/" lines under
+# "## Recent sessions" and drops anything else there. Stop fires every turn, so
+# snapshots are taken only when something would be lost (plus one baseline per
+# UTC day) — otherwise the last-N copies would all be near-identical.
+HUB_HISTORY_DIRNAME = ".history"
+HUB_HISTORY_KEEP_DEFAULT = 10
+HUB_SHRINK_RATIO = 0.75       # new text under 75% of the old size ...
+HUB_SHRINK_MIN_BYTES = 200    # ... and at least this many bytes smaller
+_SNAP_STAMP_RE = re.compile(r"^(\d{8})T\d{12}Z\.md$")
+
+
+def hub_history_dir() -> pathlib.Path:
+    return PROJECTS / HUB_HISTORY_DIRNAME
+
+
+def _history_keep() -> int:
+    try:
+        return max(1, int(os.environ.get("RAVEN_HUB_HISTORY_KEEP", HUB_HISTORY_KEEP_DEFAULT)))
+    except ValueError:
+        return HUB_HISTORY_KEEP_DEFAULT
+
+
+def list_hub_snapshots(project: str) -> list[pathlib.Path]:
+    """Snapshots of one project's hub, oldest first. Exact-name match, so
+    project "a" never picks up the snapshots of project "a.b"."""
+    hist = hub_history_dir()
+    prefix = f"{project}."
+    out: list[pathlib.Path] = []
+    try:
+        for p in hist.iterdir():
+            if p.name.startswith(prefix) and _SNAP_STAMP_RE.match(p.name[len(prefix):]):
+                out.append(p)
+    except OSError:
+        return []
+    return sorted(out, key=lambda p: p.name)
+
+
+def _snapshot_today(project: str) -> bool:
+    today = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%d")
+    prefix = f"{project}."
+    for p in list_hub_snapshots(project):
+        m = _SNAP_STAMP_RE.match(p.name[len(prefix):])
+        if m and m.group(1) == today:
+            return True
+    return False
+
+
+def _snapshot_hub(hub: pathlib.Path, project: str) -> Optional[pathlib.Path]:
+    """Byte-exact copy of the hub into projects/.history/. None on failure."""
+    now = datetime.datetime.now(datetime.timezone.utc)
+    dest = hub_history_dir() / f"{project}.{now.strftime('%Y%m%dT%H%M%S')}{now.microsecond:06d}Z.md"
+    try:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(hub, dest)
+    except OSError:
+        return None
+    return dest
+
+
+def _prune_hub_snapshots(project: str) -> None:
+    snaps = list_hub_snapshots(project)
+    for old in snaps[: max(0, len(snaps) - _history_keep())]:
+        try:
+            old.unlink()
+        except OSError:
+            pass
+
+
+def snapshot_hub(hub: pathlib.Path, project: str) -> Optional[pathlib.Path]:
+    """Snapshot the hub into projects/.history/ and prune old copies.
+    Shared by update_hub_recent_session and decision.py. None on failure."""
+    snap = _snapshot_hub(hub, project)
+    if snap is not None:
+        _prune_hub_snapshots(project)
+    return snap
+
+
+def _recent_sessions_dropped(rest: str) -> list[str]:
+    """Lines under '## Recent sessions' that the rewrite would discard for good.
+    Older session links beyond the cap are by design and not counted here."""
+    return [
+        ln for ln in rest.splitlines()
+        if ln.strip()
+        and not ln.strip().startswith("- [[sessions/")
+        and ln.strip() != "- (none yet)"
+    ]
+
+
+def _warn(msg: str) -> None:
+    print(f"   [raven] {msg}", file=sys.stderr)
+
+
+# ── Redaction before memory writes ────────────────────────────────────────────
+# Uses the same 11 patterns as the commit gate (scripts/guards/secret_patterns.py).
+# Rules: session note / hub line / decision text → mask in place; memory card →
+# do not write. If the pattern module cannot be loaded, nothing is written
+# unscanned. stderr lines name labels and counts, never a secret value.
+_SECRET_PATTERNS_PATH = (
+    pathlib.Path(__file__).resolve().parent.parent / "guards" / "secret_patterns.py"
+)
+_redactor_cache: list = []  # [module-or-None] once tried
+
+
+class CardWriteBlocked(RuntimeError):
+    """The memory card was not written (secret match, or redaction unavailable)."""
+
+
+def _load_redactor():
+    if not _redactor_cache:
+        try:
+            spec = importlib.util.spec_from_file_location(
+                "raven_secret_patterns", _SECRET_PATTERNS_PATH
+            )
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            _redactor_cache.append(mod)
+        except Exception:
+            _redactor_cache.append(None)
+    return _redactor_cache[0]
+
+
+def _label_summary(labels: list[str]) -> str:
+    counts: dict[str, int] = {}
+    for lb in labels:
+        counts[lb] = counts.get(lb, 0) + 1
+    return ", ".join(f"{lb} x{n}" for lb, n in counts.items())
+
+
+def redact_text_checked(text: str) -> Optional[tuple[str, list[str]]]:
+    """(masked_text, labels), or None when the pattern module is unavailable."""
+    mod = _load_redactor()
+    if mod is None:
+        return None
+    return mod.redact_text(text)
+
+
+def redact_for_write(text: str, what: str) -> Optional[str]:
+    """Mask secrets in text about to be written to the vault.
+
+    Returns the masked text (one stderr line if anything was masked), or None
+    if redaction is unavailable — then the caller must not write.
+    """
+    res = redact_text_checked(text)
+    if res is None:
+        _warn(f"{what}: NOT written — secret redaction unavailable ({_SECRET_PATTERNS_PATH})")
+        return None
+    masked, labels = res
+    if labels:
+        _warn(f"{what}: masked {len(labels)} value(s) ({_label_summary(labels)})")
+    return masked
+
+
+def update_hub_recent_session(project: str, session_link: str, summary_line: str = "") -> str:
+    """Add a session link to the hub's Recent sessions list.
+
+    Returns "written", "skipped-shrink", "skipped-no-backup",
+    "skipped-no-redactor" or "no-hub".
+    Before a rewrite that would lose content, the hub is copied to
+    projects/.history/. A rewrite that shrinks the hub a lot is skipped unless
+    RAVEN_HUB_ALLOW_SHRINK=1. The new line is secret-masked first.
+    """
     hub = ensure_project_hub(project)
     try:
-        text = hub.read_text()
+        old_text = hub.read_text()
     except OSError:
-        return
+        return "no-hub"
+    text = old_text
     now = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     text = re.sub(r"^updated:.*$", f"updated: {now}", text, count=1, flags=re.M)
     line = f"- [[{session_link}]]" + (f" — {summary_line}" if summary_line else "")
+    masked_line = redact_for_write(line, "hub recent-sessions line")
+    if masked_line is None:
+        return "skipped-no-redactor"
+    line = masked_line
     marker = "## Recent sessions"
+    dropped: list[str] = []
     if marker in text:
         before, after = text.split(marker, 1)
         rest = after.split("\n", 1)[1] if "\n" in after else ""
+        dropped = _recent_sessions_dropped(rest)
         # Keep last ~15 session lines
         lines = [ln for ln in rest.splitlines() if ln.strip().startswith("- [[sessions/")]
         lines = [line] + lines[:14]
@@ -226,7 +397,36 @@ def update_hub_recent_session(project: str, session_link: str, summary_line: str
         text = f"{before}{marker}\n{new_rest}"
     else:
         text = text.rstrip() + f"\n\n{marker}\n{line}\n"
+
+    old_bytes = len(old_text.encode("utf-8"))
+    new_bytes = len(text.encode("utf-8"))
+    allow_shrink = os.environ.get("RAVEN_HUB_ALLOW_SHRINK") == "1"
+    shrinks = (
+        new_bytes < old_bytes * HUB_SHRINK_RATIO
+        and old_bytes - new_bytes >= HUB_SHRINK_MIN_BYTES
+    )
+
+    # Snapshot when something would be lost, when the write may be refused as a
+    # shrink, or once per UTC day as a baseline. Failure here is never fatal for
+    # a harmless write.
+    snap: Optional[pathlib.Path] = None
+    if dropped or shrinks or not _snapshot_today(project):
+        snap = snapshot_hub(hub, project)
+    if dropped and snap is None:
+        _warn(
+            f"hub {hub.name}: update skipped — it would drop {len(dropped)} line(s) "
+            f"and the backup into {hub_history_dir()} failed."
+        )
+        return "skipped-no-backup"
+    if shrinks and not allow_shrink:
+        _warn(
+            f"hub {hub.name}: update skipped — new text is {new_bytes} bytes vs "
+            f"{old_bytes} now. Backup: {snap or '(backup failed)'}. "
+            "Set RAVEN_HUB_ALLOW_SHRINK=1 to write anyway."
+        )
+        return "skipped-shrink"
     hub.write_text(text)
+    return "written"
 
 
 def rebuild_index(last_session: Optional[str] = None, timestamp: Optional[str] = None) -> None:
@@ -315,6 +515,15 @@ CARD_SCHEMA = 1
 CARD_STALE_AFTER_HOURS = 24
 CARD_RELPATH = pathlib.Path(".raven") / "memory" / "CARD.md"
 _NONE_MARKERS = ("(none yet)", "(none)", "n/a")
+DECISION_READ_LIMIT = 40
+QUESTION_READ_LIMIT = 40
+# Card size: rank, then fill a character budget (not a fixed item count).
+CARD_MAX_CHARS = 2000          # whole card file, normal case
+CARD_DECISION_SHARE = 0.6      # of the room left after the fixed parts
+CARD_ITEM_MAX_CHARS = 240      # one pasted paragraph must not eat the budget
+CARD_MAX_ITEMS = 8             # per section, sanity ceiling
+CARD_MIN_LIST_ROOM = 240       # floor when the fixed parts alone reach the cap
+_MORE_RESERVE = len("- (+99 more not shown)\n")
 
 
 def manifest_project_name(cwd: Optional[pathlib.Path] = None) -> str:
@@ -330,12 +539,22 @@ def manifest_project_name(cwd: Optional[pathlib.Path] = None) -> str:
     return get_project(root)
 
 
+_CHECKBOX_RE = re.compile(r"^\[[ xX]\]\s*")
+
+
+def _is_placeholder(bullet: str) -> bool:
+    """True only when the WHOLE bullet is a none-marker ("- [ ] (none yet)",
+    "(none)", "n/a"). A real bullet that merely mentions one stays."""
+    core = _CHECKBOX_RE.sub("", bullet.strip()).strip().rstrip(".").strip().lower()
+    return core in _NONE_MARKERS
+
+
 def _usable_bullets(items: list[str], limit: int, *, decisions: bool = False) -> list[str]:
     out: list[str] = []
     for raw in items:
         s = raw.strip()
         low = s.lower()
-        if not s or any(m in low for m in _NONE_MARKERS):
+        if not s or _is_placeholder(s):
             continue
         if decisions and ("superseded" in low or s.startswith("~~")):
             continue
@@ -343,6 +562,79 @@ def _usable_bullets(items: list[str], limit: int, *, decisions: bool = False) ->
         if len(out) >= limit:
             break
     return out
+
+
+_DECISION_HEAD_RE = re.compile(r"^D(\d+) · (\d{4}-\d{2}-\d{2})")
+
+
+def _decision_sort_key(item: str) -> tuple[int, int, int]:
+    """Newest first by (date, id). Lines without 'D<n> · <date>' (hand-typed)
+    sort after the dated ones; sorted() is stable, so they keep file order."""
+    m = _DECISION_HEAD_RE.match(item)
+    if not m:
+        return (1, 0, 0)
+    return (0, -int(m.group(2).replace("-", "")), -int(m.group(1)))
+
+
+def _rank_decisions(items: list[str]) -> list[str]:
+    return sorted(items, key=_decision_sort_key)
+
+
+def _rank_questions(items: list[str]) -> list[str]:
+    """Open questions in file order; checked '[x]' ones are answered, so hidden."""
+    return [i for i in items if not re.match(r"^\[[xX]\]", i.strip())]
+
+
+def _clip(item: str, limit: int = CARD_ITEM_MAX_CHARS) -> str:
+    if len(item) <= limit:
+        return item
+    return item[: max(1, limit - 1)].rstrip() + "…"
+
+
+def _fit_to_budget(items: list[str], budget: int) -> tuple[list[str], int]:
+    """Take ranked items in order while they fit `budget` characters.
+
+    Returns (shown, omitted_count). Items are clipped first. The top item is
+    always shown (clipped harder if it alone exceeds the budget). When anything
+    is left out, room is reserved for the '(+N more not shown)' line.
+    """
+    clipped = [_clip(i) for i in items]
+    cost = lambda s: len(s) + 3  # "- " + text + "\n"  # noqa: E731
+    head = clipped[:CARD_MAX_ITEMS]
+    if len(head) == len(clipped) and sum(cost(s) for s in head) <= budget:
+        return head, 0
+    avail = budget - _MORE_RESERVE
+    shown: list[str] = []
+    used = 0
+    for s in head:
+        if shown and used + cost(s) > avail:
+            break
+        if not shown and cost(s) > avail:
+            s = _clip(s, max(20, avail - 3))
+        shown.append(s)
+        used += cost(s)
+    return shown, len(clipped) - len(shown)
+
+
+def _list_lines(shown: list[str], omitted: int) -> str:
+    lines = [f"- {s}" for s in shown]
+    if omitted:
+        lines.append(f"- (+{omitted} more not shown)")
+    return "\n".join(lines) or "- (none)"
+
+
+def _block_card_on_secret(text: str, hub: pathlib.Path) -> None:
+    """Raise CardWriteBlocked (and print one stderr line) if the text matches a
+    secret pattern, or if the pattern module cannot be loaded."""
+    scanned = redact_text_checked(text)
+    if scanned is None:
+        _warn(f"memory card NOT written — secret redaction unavailable ({_SECRET_PATTERNS_PATH})")
+        raise CardWriteBlocked("redaction unavailable")
+    if scanned[1]:
+        found = _label_summary(scanned[1])
+        _warn(f"memory card NOT written — hub text matches secret pattern(s): {found}. "
+              f"Remove it from {hub} and the card rebuilds.")
+        raise CardWriteBlocked(f"secret pattern(s) in hub text: {found}")
 
 
 def memory_card_path(project_root: pathlib.Path) -> pathlib.Path:
@@ -368,38 +660,67 @@ def write_memory_card(
         hub_text = hub.read_text(errors="replace")
     except OSError:
         pass
-    questions = _usable_bullets(section_bullets(hub_text, "Open questions", 8), 3)
-    decisions = _usable_bullets(
-        section_bullets(hub_text, "Key decisions", 8), 3, decisions=True
+    # Read wide, filter, rank, then fit a character budget. Replaced decisions
+    # and answered questions must not crowd live ones out of a short window.
+    questions = _rank_questions(
+        _usable_bullets(section_bullets(hub_text, "Open questions", QUESTION_READ_LIMIT),
+                        QUESTION_READ_LIMIT)
+    )
+    decisions = _rank_decisions(
+        _usable_bullets(section_bullets(hub_text, "Key decisions", DECISION_READ_LIMIT),
+                        DECISION_READ_LIMIT, decisions=True)
     )
     if not decisions:
-        decisions = _usable_bullets(
-            section_bullets(hub_text, "Decisions", 8), 3, decisions=True
+        decisions = _rank_decisions(
+            _usable_bullets(section_bullets(hub_text, "Decisions", DECISION_READ_LIMIT),
+                            DECISION_READ_LIMIT, decisions=True)
         )
+    # Never write a card that carries a secret into the repo folder. Scan the
+    # FULL ranked text first: clipping could cut a secret in half and hide it.
+    # Keep the old card as it is; the hook retries each turn until the hub is clean.
+    _block_card_on_secret("\n".join(questions + decisions), hub)
+
     now = datetime.datetime.now(datetime.timezone.utc)
     written = now.strftime("%Y-%m-%dT%H:%M:%SZ")
     status = "FRESH" if questions or decisions or hub_text else "NONE"
     dash = str(dashboard_path())
-    q_lines = "\n".join(f"- {q}" for q in questions) or "- (none)"
-    d_lines = "\n".join(f"- {d}" for d in decisions) or "- (none)"
-    body = (
-        f"schema: {CARD_SCHEMA}\n"
-        f"status: {status}\n"
-        f"written_at: {written}\n"
-        f"stale_after_hours: {CARD_STALE_AFTER_HOURS}\n"
-        f"project: {name}\n"
-        f"session_id: {session_id or '(none)'}\n"
-        f"dashboard: {dash}\n"
-        f"\n"
-        f"## Open questions\n{q_lines}\n"
-        f"\n"
-        f"## Open decisions\n{d_lines}\n"
-        f"\n"
-        f"## Agent rules\n"
-        f"- If schema is not {CARD_SCHEMA}: MEMORY: INVALID — do not invent.\n"
-        f"- If written_at older than stale_after_hours: STALE — do not treat as current.\n"
-        f"- Do not read ~/RavenVault or knowledge-graph.json unless asked.\n"
-    )
+
+    def build(q_lines: str, d_lines: str) -> str:
+        return (
+            f"schema: {CARD_SCHEMA}\n"
+            f"status: {status}\n"
+            f"written_at: {written}\n"
+            f"stale_after_hours: {CARD_STALE_AFTER_HOURS}\n"
+            f"project: {name}\n"
+            f"session_id: {session_id or '(none)'}\n"
+            f"dashboard: {dash}\n"
+            f"\n"
+            f"## Open questions\n{q_lines}\n"
+            f"\n"
+            f"## Open decisions\n{d_lines}\n"
+            f"\n"
+            f"## Agent rules\n"
+            f"- If schema is not {CARD_SCHEMA}: MEMORY: INVALID — do not invent.\n"
+            f"- If written_at older than stale_after_hours: STALE — do not treat as current.\n"
+            f"- Do not read ~/RavenVault or knowledge-graph.json unless asked. "
+            f"To search past notes when asked: "
+            f"python3 scripts/memory/memory-search.py \"<words>\" "
+            f"(read-only; see docs/MEMORY-VERBS.md).\n"
+            f"- Only when the user asks to record a decision: "
+            f"python3 scripts/memory/decision.py add \"<text>\" | supersede D<n> \"<text>\" "
+            f"(see docs/MEMORY-VERBS.md).\n"
+        )
+
+    # Room for the two lists = cap minus everything else on the card.
+    placeholder = "- (none)"
+    fixed = len(build(placeholder, placeholder)) - 2 * (len(placeholder) + 1)
+    room = max(CARD_MIN_LIST_ROOM, CARD_MAX_CHARS - fixed)
+    d_budget = int(room * CARD_DECISION_SHARE)
+    q_shown, q_more = _fit_to_budget(questions, room - d_budget)
+    d_shown, d_more = _fit_to_budget(decisions, d_budget)
+    body = build(_list_lines(q_shown, q_more), _list_lines(d_shown, d_more))
+    # Final check on what is actually written (header, markers, rules too).
+    _block_card_on_secret(body, hub)
     dest = memory_card_path(root)
     dest.parent.mkdir(parents=True, exist_ok=True)
     tmp = dest.with_name("CARD.md.tmp")

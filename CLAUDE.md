@@ -151,6 +151,7 @@ These are the **real Claude Code hooks** wired in this project. `PostEdit` and `
 | `UserPromptSubmit` | Every user message arrives | `hook-run.py` → `memory-card-hook.py` → `triage-router.py` → `architect-router.py` → `model-router.py` → `cve-prompt-guard.py` → `push-approve.py`. A missing script writes `.raven/audit/` and exits 0. It does not block the prompt. |
 | `PreToolUse` (matcher: `Write\|Edit\|MultiEdit\|NotebookEdit\|Bash`) | Before a mutating tool call | `hook-run.py` → `route-gate.py` + `push-gate.py` (the Educate gate: denies writes until `.raven/.push-approved`). A missing script reports itself and exits 0. |
 | `PostToolUse` (matcher: `Write\|Edit\|MultiEdit`) | After any file write/edit | `hook-run.py` → `db-guard.py` + `secret-scan.py` `--changed-files-only` |
+| `PreCompact` | Context is about to compact (manual or auto) | `hook-run.py` → `token-guard.py`: records the compaction and prints a fixed instruction for the compaction summary (keep open questions and decisions; read the memory card after). It cannot inject context and never blocks. |
 | `Stop` | Fires at the end of every turn (not just session end) | `hook-run.py` → `token-meter-write.py` → `token-guard.py` → `dashboard.py` `--if-stale 15` → `obsidian-log.py` → `knowledge-extract.py` → `session-gate.py` → `code-xray.py` → `memory-card-hook.py --event exit` |
 
 **Git-level (NOT a Claude Code hook):**

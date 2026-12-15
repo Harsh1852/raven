@@ -1,0 +1,367 @@
+#!/usr/bin/env python3
+"""memory-search.py: read-only keyword search over one project's notes."""
+from __future__ import annotations
+
+import contextlib
+import importlib.util
+import io
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts" / "memory"))
+
+import vault_common as vc  # noqa: E402
+
+_spec = importlib.util.spec_from_file_location("memory_search", ROOT / "scripts" / "memory" / "memory-search.py")
+ms = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(ms)
+
+PROJECT = "srch"
+FAKE_KEY = "sk-" + "a1B2c3D4e5F6g7H8i9J0k1L2m3N4"  # shaped like an API key, not one
+
+
+HUB = """---
+type: project
+name: srch
+updated: 2026-12-10T00:00:00Z
+---
+# srch
+
+## Open questions
+- [ ] (none yet)
+
+## Key decisions
+- D3 · 2026-12-14 · chose sqlite for the cache because it is simple · replaces D1
+- D2 · 2026-12-12 · use plain files for notes
+- ~~D1 · 2026-12-10 · chose redis for the cache~~ · replaced by D3
+
+## Concepts
+- [[concepts/cache-layer]]
+
+## Recent sessions
+- [[sessions/2026-12-01-srch]] — 15:07
+"""
+
+
+class SearchBase(unittest.TestCase):
+    def setUp(self):
+        self._td = tempfile.TemporaryDirectory()
+        self.addCleanup(self._td.cleanup)
+        self.vault = Path(self._td.name) / "vault"
+        self.projects = self.vault / "projects"
+        self.sessions = self.vault / "sessions"
+        self.concepts = self.vault / "concepts"
+        self.decisions = self.vault / "decisions"
+        for d in (self.projects, self.sessions, self.concepts, self.decisions, self.sessions / "raw", self.projects / ".history"):
+            d.mkdir(parents=True)
+        for name, val in (("PROJECTS", self.projects), ("SESSIONS", self.sessions),
+                          ("CONCEPTS", self.concepts), ("DECISIONS", self.decisions)):
+            p = mock.patch.object(vc, name, val)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def write(self, path: Path, text: str):
+        path.write_text(text, encoding="utf-8")
+        return path
+
+    def seed(self):
+        self.write(self.projects / f"{PROJECT}.md", HUB)
+        self.write(self.sessions / f"2026-12-01-{PROJECT}.md",
+                   "---\ntype: session\n---\n# Session\nWe tried the cache layer today\nNothing else\n")
+        self.write(self.sessions / f"2026-12-05-{PROJECT}.md", "Later we benchmarked the cache again\n")
+        self.write(self.concepts / "cache-layer.md",
+                   f"---\ntype: concept\nproject: {PROJECT}\nupdated: 2026-12-09T00:00:00Z\n---\n"
+                   "# Cache Layer\n- the cache layer holds hot rows\n")
+        self.write(self.decisions / "other-note.md",
+                   "---\ntype: decision\nproject: another\n---\n# other\ncache decision for another project\n")
+
+    def run_search(self, *argv, project=PROJECT):
+        out, err = io.StringIO(), io.StringIO()
+        rc = ms.run(list(argv) + ["--project", project], out=out, err=err)
+        return rc, out.getvalue(), err.getvalue()
+
+    def tree_state(self):
+        return sorted((str(p.relative_to(self.vault)), p.stat().st_mtime_ns, p.stat().st_size)
+                      for p in self.vault.rglob("*") if p.is_file())
+
+
+class TestMatching(SearchBase):
+    def test_finds_hub_session_concept_lines_with_file_and_line(self):
+        self.seed()
+        rc, out, _ = self.run_search("cache")
+        self.assertEqual(rc, 0)
+        self.assertIn("projects/srch.md:", out)
+        self.assertIn("sessions/2026-12-01-srch.md:", out)
+        self.assertIn("concepts/cache-layer.md:", out)
+        self.assertIn("(searched 4 files)", out)
+
+    def test_line_numbers_count_front_matter(self):
+        self.seed()
+        _, out, _ = self.run_search("hot rows")
+        self.assertIn("concepts/cache-layer.md:7  ", out)  # 5 front-matter lines + heading + bullet
+
+    def test_case_insensitive(self):
+        self.seed()
+        rc, out, _ = self.run_search("SQLITE")
+        self.assertEqual(rc, 0)
+        self.assertIn("chose sqlite", out)
+
+    def test_all_words_must_share_a_line_by_default(self):
+        self.seed()
+        rc, out, _ = self.run_search("sqlite redis")
+        self.assertEqual(rc, 1)
+        self.assertIn("no results", out)
+
+    def test_any_mode_matches_either_word(self):
+        self.seed()
+        rc, out, _ = self.run_search("sqlite redis", "--any")
+        self.assertEqual(rc, 0)
+        self.assertIn("2 results", out)
+
+    def test_front_matter_and_placeholders_do_not_match(self):
+        self.seed()
+        rc, _, _ = self.run_search("type:")
+        self.assertEqual(rc, 1)
+        rc, _, _ = self.run_search("none yet")
+        self.assertEqual(rc, 1)
+
+
+class TestScope(SearchBase):
+    def test_exact_project_name_only(self):
+        self.seed()
+        self.write(self.sessions / f"2026-12-02-{PROJECT}.v2.md", "cache note from srch.v2\n")
+        _, out, _ = self.run_search("cache")
+        self.assertNotIn("srch.v2", out)
+
+    def test_other_projects_notes_excluded_then_included(self):
+        self.seed()
+        _, out, _ = self.run_search("another")
+        self.assertNotIn("other-note", out)
+        rc, out, _ = self.run_search("another", "--all-projects")
+        self.assertEqual(rc, 0)
+        self.assertIn("decisions/other-note.md", out)
+
+    def test_hub_linked_note_without_project_front_matter_is_included(self):
+        self.seed()
+        self.write(self.concepts / "cache-layer.md", "# Cache Layer\n- linked from hub, no front matter\n")
+        rc, out, _ = self.run_search("linked from hub")
+        self.assertEqual(rc, 0)
+
+    def test_raw_sessions_and_history_never_searched(self):
+        self.seed()
+        self.write(self.sessions / "raw" / f"2026-12-01-{PROJECT}.md", "zzraw secret-ish text\n")
+        self.write(self.projects / ".history" / f"{PROJECT}.20261201T000000000000Z.md", "zzhistory text\n")
+        for word in ("zzraw", "zzhistory"):
+            rc, _, _ = self.run_search(word, "--all-projects")
+            self.assertEqual(rc, 1, word)
+
+
+class TestRanking(SearchBase):
+    def test_live_decision_before_hub_line_before_notes_before_sessions(self):
+        self.seed()
+        _, out, _ = self.run_search("cache")
+        order = [ln.split()[1] for ln in out.splitlines() if ln.startswith("[")]
+        self.assertEqual(order[0], "decision")
+        self.assertLess(order.index("hub"), order.index("concept"))
+        self.assertLess(order.index("concept"), order.index("session"))
+
+    def test_replaced_decision_is_marked_and_last(self):
+        self.seed()
+        _, out, _ = self.run_search("cache")
+        results = [ln for ln in out.splitlines() if ln.startswith("[")]
+        self.assertIn("decision (replaced)", results[-1])
+        self.assertIn("chose redis", results[-1])
+
+    def test_newer_session_first(self):
+        self.seed()
+        _, out, _ = self.run_search("cache")
+        self.assertLess(out.index("2026-12-05-srch"), out.index("2026-12-01-srch"))
+
+    def test_more_words_matched_wins_in_any_mode(self):
+        self.seed()
+        self.write(self.sessions / f"2026-12-06-{PROJECT}.md", "alpha only\nalpha beta both\n")
+        _, out, _ = self.run_search("alpha beta", "--any")
+        first = [ln for ln in out.splitlines() if ln.startswith("[1]")][0]
+        self.assertIn("alpha beta both", first)
+
+
+class TestLimitAndClip(SearchBase):
+    def test_limit_and_exact_more_count(self):
+        self.write(self.projects / f"{PROJECT}.md", "# srch\n")
+        self.write(self.sessions / f"2026-12-01-{PROJECT}.md", "\n".join(f"hit number {i}" for i in range(12)) + "\n")
+        rc, out, _ = self.run_search("hit", "--limit", "5")
+        self.assertEqual(rc, 0)
+        self.assertEqual(len([ln for ln in out.splitlines() if ln.startswith("[")]), 5)
+        self.assertIn("(+7 more matches not shown; use --limit)", out)
+        self.assertIn("12 results", out)
+
+    def test_default_limit_is_8(self):
+        self.write(self.projects / f"{PROJECT}.md", "# srch\n")
+        self.write(self.sessions / f"2026-12-01-{PROJECT}.md", "\n".join(f"hit {i}" for i in range(10)) + "\n")
+        _, out, _ = self.run_search("hit")
+        self.assertEqual(len([ln for ln in out.splitlines() if ln.startswith("[")]), 8)
+        self.assertIn("(+2 more matches", out)
+
+    def test_no_more_line_when_everything_shown(self):
+        self.seed()
+        _, out, _ = self.run_search("sqlite")
+        self.assertNotIn("more matches", out)
+
+    def test_long_line_is_clipped(self):
+        self.write(self.projects / f"{PROJECT}.md", "# srch\n")
+        self.write(self.sessions / f"2026-12-01-{PROJECT}.md", "needle " + "x" * 600 + "\n")
+        _, out, _ = self.run_search("needle")
+        line = [ln for ln in out.splitlines() if ln.startswith("[1]")][0]
+        self.assertLess(len(line), 260)
+        self.assertTrue(line.endswith("..."))
+
+
+class TestSecrets(SearchBase):
+    def test_secret_in_old_note_is_masked_in_output(self):
+        self.write(self.projects / f"{PROJECT}.md", "# srch\n")
+        self.write(self.sessions / f"2026-12-01-{PROJECT}.md", f"deploy used key {FAKE_KEY} for the run\n")
+        rc, out, _ = self.run_search("deploy")
+        self.assertEqual(rc, 0)
+        self.assertNotIn(FAKE_KEY, out)
+        self.assertIn("[REDACTED:", out)
+
+    def test_secret_in_query_is_not_echoed(self):
+        self.seed()
+        rc, out, _ = self.run_search(FAKE_KEY)
+        self.assertEqual(rc, 1)
+        self.assertNotIn(FAKE_KEY, out)
+
+    def test_masker_missing_prints_nothing_and_exits_3(self):
+        self.seed()
+        with mock.patch.object(vc, "redact_text_checked", return_value=None):
+            rc, out, err = self.run_search("cache")
+        self.assertEqual(rc, 3)
+        self.assertEqual(out, "")
+        self.assertIn("UNAVAILABLE", err)
+        self.assertNotIn("cache layer holds", err)
+
+
+class TestUnavailableVsNoResults(SearchBase):
+    def test_missing_vault_is_unavailable_not_no_results(self):
+        with mock.patch.object(vc, "PROJECTS", self.vault / "nope1"), \
+             mock.patch.object(vc, "SESSIONS", self.vault / "nope2"), \
+             mock.patch.object(vc, "CONCEPTS", self.vault / "nope3"), \
+             mock.patch.object(vc, "DECISIONS", self.vault / "nope4"):
+            rc, out, err = self.run_search("cache")
+        self.assertEqual(rc, 3)
+        self.assertIn("UNAVAILABLE", err)
+        self.assertIn("nothing was searched", err)
+        self.assertNotIn("no results", out)
+
+    def test_project_with_no_notes_is_unavailable(self):
+        self.seed()
+        rc, out, err = self.run_search("cache", project="typo-name")
+        self.assertEqual(rc, 3)
+        self.assertIn("no memory notes found for project 'typo-name'", err)
+
+    def test_searched_but_nothing_matched_is_exit_1_and_says_how_many_files(self):
+        self.seed()
+        rc, out, err = self.run_search("zebra")
+        self.assertEqual(rc, 1)
+        self.assertIn("no results for 'zebra'", out)
+        self.assertIn("searched 4 files", out)
+        self.assertEqual(err, "")
+
+    def test_unreadable_file_warns_but_results_still_print(self):
+        self.seed()
+        real = Path.read_bytes
+
+        def flaky(self_path):
+            if self_path.name == "2026-12-05-srch.md":
+                raise PermissionError("locked")
+            return real(self_path)
+
+        with mock.patch.object(Path, "read_bytes", flaky):
+            rc, out, _ = self.run_search("cache")
+        self.assertEqual(rc, 0)
+        self.assertIn("note: 1 file(s) could not be read", out)
+        self.assertNotIn("2026-12-05-srch", out)
+
+    def test_all_files_unreadable_is_unavailable(self):
+        self.seed()
+        with mock.patch.object(Path, "read_bytes", side_effect=PermissionError("locked")):
+            rc, _, err = self.run_search("cache")
+        self.assertEqual(rc, 3)
+        self.assertIn("could not be read", err)
+
+    def test_oversized_file_is_skipped_with_a_note(self):
+        self.seed()
+        self.write(self.sessions / f"2026-12-07-{PROJECT}.md", "cache " + "y" * (ms.MAX_FILE_BYTES + 10))
+        rc, out, _ = self.run_search("cache")
+        self.assertEqual(rc, 0)
+        self.assertIn("over 512 KB were skipped", out)
+        self.assertNotIn("2026-12-07", out)
+
+
+class TestBadInput(SearchBase):
+    def test_empty_query_exit_2(self):
+        self.seed()
+        rc, _, err = self.run_search("   ")
+        self.assertEqual(rc, 2)
+        self.assertIn("empty", err)
+
+    def test_bad_limit_exit_2(self):
+        self.seed()
+        for bad in ("0", "-3", "abc"):
+            with contextlib.redirect_stderr(io.StringIO()):
+                rc, _, _ = self.run_search("cache", "--limit", bad)
+            self.assertEqual(rc, 2, bad)
+
+
+class TestReadOnly(SearchBase):
+    def test_search_writes_nothing(self):
+        self.seed()
+        before = self.tree_state()
+        self.run_search("cache")
+        self.run_search("zebra")
+        self.run_search("cache", "--all-projects")
+        self.assertEqual(self.tree_state(), before)
+
+
+class TestCliWithWindowsEncoding(SearchBase):
+    def test_subprocess_with_cp1252_console_does_not_crash(self):
+        home = Path(self._td.name) / "home"
+        (home / "RavenVault" / "projects").mkdir(parents=True)
+        (home / "RavenVault" / "sessions").mkdir()
+        (home / "RavenVault" / "projects" / f"{PROJECT}.md").write_text("# srch\n- note · with a dot ✅ symbol\n", encoding="utf-8")
+        env = dict(os.environ, USERPROFILE=str(home), HOME=str(home), PYTHONIOENCODING="cp1252")
+        env.pop("PYTHONUTF8", None)
+        res = subprocess.run(
+            [sys.executable, str(ROOT / "scripts" / "memory" / "memory-search.py"), "symbol", "--project", PROJECT],
+            capture_output=True, env=env, cwd=self._td.name,
+        )
+        self.assertEqual(res.returncode, 0, res.stderr.decode("cp1252", "replace"))
+        self.assertIn(b"symbol", res.stdout)
+
+
+class TestCardRule(unittest.TestCase):
+    def test_card_rule_points_at_the_search_command(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "repo"
+            (root / ".raven").mkdir(parents=True)
+            (root / ".raven" / "manifest.json").write_text('{"project": "card-rule"}')
+            projects = Path(td) / "projects"
+            projects.mkdir()
+            with mock.patch.object(vc, "PROJECTS", projects), mock.patch.object(vc, "ensure_dirs"):
+                vc.ensure_project_hub("card-rule")
+                vc.write_memory_card(root)
+            text = (root / ".raven" / "memory" / "CARD.md").read_text(encoding="utf-8")
+        self.assertIn("Do not read ~/RavenVault or knowledge-graph.json unless asked.", text)
+        self.assertIn('python3 scripts/memory/memory-search.py "<words>"', text)
+        self.assertIn("read-only", text)
+        self.assertIn("schema: 1", text)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -18,19 +18,29 @@ args = parser.parse_args()
 PR_MODE = args.pr or args.changed_files_only
 
 # ── Secret patterns ────────────────────────────────────────────────────────────
-PATTERNS = [
-    (r'AKIA[0-9A-Z]{16}',                                                    "AWS Access Key"),
-    (r'(?i)aws.{0,20}secret.{0,20}["\'][A-Za-z0-9+/]{40}["\']',             "AWS Secret Key"),
-    (r'sk-[A-Za-z0-9]{20,}',                                                 "OpenAI API Key"),
-    (r'(?i)(api[_-]?key|api[_-]?secret)\s*=\s*["\'][A-Za-z0-9+/._-]{16,}',  "API Key"),
-    (r'(?i)password\s*=\s*["\'][^"\']{8,}["\']',                             "Hardcoded Password"),
-    (r'-----BEGIN (RSA|EC|OPENSSH|DSA) PRIVATE KEY-----',                     "Private Key"),
-    (r'(?i)bearer\s+[A-Za-z0-9\-._~+/]{20,}',                               "Bearer Token"),
-    (r'(?i)(secret_key|private_key)\s*=\s*["\'][^"\']{8,}["\']',            "Secret Key"),
-    (r'AIza[0-9A-Za-z\-_]{35}',                                              "Google API Key"),
-    (r'ghp_[A-Za-z0-9]{36}',                                                 "GitHub Personal Token"),
-    (r'xoxb-[0-9]{11}-[0-9]{11}-[A-Za-z0-9]{24}',                          "Slack Bot Token"),
-]
+# Single source: secret_patterns.py next to this script (also used to redact
+# memory writes). raven-sync copies this file ALONE into projects, so a frozen
+# fallback stays below — tests/test_secret_patterns.py keeps the two identical.
+# A missing or broken module must never block a commit.
+try:
+    _here = os.path.dirname(os.path.realpath(__file__))
+    if _here not in sys.path:
+        sys.path.append(_here)
+    from secret_patterns import PATTERNS
+except Exception:
+    PATTERNS = [
+        (r'AKIA[0-9A-Z]{16}',                                                    "AWS Access Key"),
+        (r'(?i)aws.{0,20}secret.{0,20}["\'][A-Za-z0-9+/]{40}["\']',             "AWS Secret Key"),
+        (r'sk-[A-Za-z0-9]{20,}',                                                 "OpenAI API Key"),
+        (r'(?i)(api[_-]?key|api[_-]?secret)\s*=\s*["\'][A-Za-z0-9+/._-]{16,}',  "API Key"),
+        (r'(?i)password\s*=\s*["\'][^"\']{8,}["\']',                             "Hardcoded Password"),
+        (r'-----BEGIN (RSA|EC|OPENSSH|DSA) PRIVATE KEY-----',                     "Private Key"),
+        (r'(?i)bearer\s+[A-Za-z0-9\-._~+/]{20,}',                               "Bearer Token"),
+        (r'(?i)(secret_key|private_key)\s*=\s*["\'][^"\']{8,}["\']',            "Secret Key"),
+        (r'AIza[0-9A-Za-z\-_]{35}',                                              "Google API Key"),
+        (r'ghp_[A-Za-z0-9]{36}',                                                 "GitHub Personal Token"),
+        (r'xoxb-[0-9]{11}-[0-9]{11}-[A-Za-z0-9]{24}',                          "Slack Bot Token"),
+    ]
 
 # ── Critical .gitignore entries ────────────────────────────────────────────────
 REQUIRED_GITIGNORE = [
