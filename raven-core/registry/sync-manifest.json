@@ -18,6 +18,8 @@
     "scripts/memory/vault_common.py",
     "scripts/memory/ide-boot.py",
     "scripts/memory/obsidian-log.py",
-    "scripts/guards/secret_patterns.py"
+    "scripts/guards/secret_patterns.py",
+    "scripts/memory/decision.py",
+    "scripts/memory/memory-search.py"
   ]
 }
