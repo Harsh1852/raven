@@ -90,6 +90,9 @@ class TestMemoryCard(unittest.TestCase):
         self.assertIn("docs/MEMORY-VERBS.md", text)
         self.assertIn("To search past notes when asked:", text)
         self.assertIn('scripts/memory/memory-search.py "<words>"', text)
+        # plugin-only projects have no scripts/ folder: both scripts get a fallback path
+        self.assertIn("${CLAUDE_PLUGIN_ROOT}/scripts/memory/memory-search.py", text)
+        self.assertIn("${CLAUDE_PLUGIN_ROOT}/scripts/memory/decision.py", text)
         self.assertNotIn("superseded", text)
 
     # ── Stage D: ranked, size-capped card ─────────────────────────────────────

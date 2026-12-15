@@ -58,4 +58,6 @@ Read-only keyword search. No index, no model call, no network, nothing is writte
 
 ## Not covered
 
-`decision.py` and `memory-search.py` live in `scripts/memory/` only. They are not copied into the plugin or `raven-core` mirrors, and not listed in `sync-manifest.json`, so a project that did not get `scripts/memory/` has no such script and the card's lookup line will point at a missing file.
+`decision.py` and `memory-search.py` live in `scripts/memory/`. `raven-sync` copies them to registered projects (they are in `sync-manifest.json`), and the plugin zip carries all of `scripts/memory/`. They are not in the `raven-core` stub mirrors.
+
+A project that has only the plugin, with no `scripts/` folder of its own, finds them under `${CLAUDE_PLUGIN_ROOT}/scripts/memory/`. The card's rule lines and the PreCompact note give both paths. Not verified: that `CLAUDE_PLUGIN_ROOT` is set in the shell Claude runs ordinary commands in. Hooks get it; `CLAUDE.md` already relies on it for `raven-first.py`.

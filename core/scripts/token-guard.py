@@ -46,7 +46,8 @@ PRECOMPACT_NOTE = (
     "changed, and any open questions or decisions. Project memory is in "
     ".raven/memory/CARD.md (open questions, live decisions): read it after "
     "compaction before continuing. Search older notes only if the user asks: "
-    'python3 scripts/memory/memory-search.py "<words>".'
+    'python3 scripts/memory/memory-search.py "<words>" '
+    '(plugin-only project: python3 "${CLAUDE_PLUGIN_ROOT}/scripts/memory/memory-search.py" "<words>").'
 )
 
 

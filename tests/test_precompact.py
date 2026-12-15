@@ -58,6 +58,7 @@ class TestHandler(GuardRun):
         self.assertLess(len(note), 500)
         self.assertIn(".raven/memory/CARD.md", note)
         self.assertIn('memory-search.py "<words>"', note)
+        self.assertIn("${CLAUDE_PLUGIN_ROOT}/scripts/memory/memory-search.py", note)
         self.assertNotIn("raven-mem", note)
         self.assertFalse(note.lstrip().startswith("{"))  # plain text, not JSON
 

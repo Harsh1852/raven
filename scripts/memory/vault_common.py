@@ -705,10 +705,12 @@ def write_memory_card(
             f"- Do not read ~/RavenVault or knowledge-graph.json unless asked. "
             f"To search past notes when asked: "
             f"python3 scripts/memory/memory-search.py \"<words>\" "
-            f"(read-only; see docs/MEMORY-VERBS.md).\n"
+            f"(read-only; plugin-only project: use ${{CLAUDE_PLUGIN_ROOT}}/scripts/memory/memory-search.py; "
+            f"see docs/MEMORY-VERBS.md).\n"
             f"- Only when the user asks to record a decision: "
             f"python3 scripts/memory/decision.py add \"<text>\" | supersede D<n> \"<text>\" "
-            f"(see docs/MEMORY-VERBS.md).\n"
+            f"(plugin-only project: use ${{CLAUDE_PLUGIN_ROOT}}/scripts/memory/decision.py; "
+            f"see docs/MEMORY-VERBS.md).\n"
         )
 
     # Room for the two lists = cap minus everything else on the card.
