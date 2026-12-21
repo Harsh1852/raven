@@ -11,6 +11,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 from typing import Optional
 
 VAULT = pathlib.Path.home() / "RavenVault"
@@ -637,6 +638,34 @@ def _block_card_on_secret(text: str, hub: pathlib.Path) -> None:
         raise CardWriteBlocked(f"secret pattern(s) in hub text: {found}")
 
 
+def _atomic_write_text(dest: pathlib.Path, body: str, attempts: int = 5) -> None:
+    """Write dest through a temp file that only this process uses.
+
+    The card is written by several hooks that can run at the same moment. A
+    shared temp name let them overwrite each other, and on Windows the final
+    rename can fail while another program (a sync client, another hook) has
+    the target open. So: a per-process temp name, a short retry on the
+    rename, and the temp file is always removed. The last error is raised if
+    every attempt fails, as before.
+    """
+    tmp = dest.with_name(f"{dest.name}.{os.getpid()}.tmp")
+    try:
+        tmp.write_text(body, encoding="utf-8")
+        for attempt in range(attempts):
+            try:
+                os.replace(tmp, dest)
+                return
+            except OSError:
+                if attempt == attempts - 1:
+                    raise
+                time.sleep(0.05 * (attempt + 1))
+    finally:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+
+
 def memory_card_path(project_root: pathlib.Path) -> pathlib.Path:
     return project_root / CARD_RELPATH
 
@@ -725,9 +754,7 @@ def write_memory_card(
     _block_card_on_secret(body, hub)
     dest = memory_card_path(root)
     dest.parent.mkdir(parents=True, exist_ok=True)
-    tmp = dest.with_name("CARD.md.tmp")
-    tmp.write_text(body, encoding="utf-8")
-    os.replace(tmp, dest)
+    _atomic_write_text(dest, body)
     return dest
 
 
