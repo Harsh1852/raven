@@ -127,6 +127,10 @@ def main() -> int:
         print(f"hook script missing: {script}", file=sys.stderr)
         _audit(script)
         return 0
+    # Tell the script it was started as a hook, so it may read the hook payload
+    # from stdin (memory-card-hook does, for the session id). A script run by
+    # hand or by another script does not get this and never waits on stdin.
+    os.environ["RAVEN_HOOK_RUN"] = os.path.basename(script)
     os.execv(sys.executable, [sys.executable, script, *sys.argv[2:]])
     return 0
 

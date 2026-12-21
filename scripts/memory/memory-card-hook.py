@@ -11,6 +11,9 @@ Never fails the caller (exit 0). Does not read secrets.
 from __future__ import annotations
 
 import datetime
+import json
+import os
+import re
 import sys
 from pathlib import Path
 
@@ -72,14 +75,35 @@ def card_state(card: Path) -> str:
     return "fresh"
 
 
-def refresh_card(root: Path) -> Path:
+_SESSION_ID_RE = re.compile(r"[A-Za-z0-9._-]{1,64}")
+
+
+def hook_session_id() -> str:
+    """The session id from the hook payload on stdin, or "".
+
+    Only read when hook-run.py started this script as a hook. Any other caller
+    (raven-first, a git hook, a terminal) may hold stdin open forever, so it is
+    never read there. Anything odd in the payload gives "": the card then says
+    (none), which is better than a made-up value.
+    """
+    if os.environ.get("RAVEN_HOOK_RUN") != Path(__file__).name:
+        return ""
+    try:
+        data = json.loads(sys.stdin.read() or "{}")
+    except Exception:
+        return ""
+    sid = data.get("session_id") if isinstance(data, dict) else ""
+    return sid if isinstance(sid, str) and _SESSION_ID_RE.fullmatch(sid) else ""
+
+
+def refresh_card(root: Path, session_id: str = "") -> Path:
     """Rebuild CARD.md from the Obsidian project hub."""
     name = manifest_project_name(root) or "raven"
     try:
         ensure_project_hub(name)
     except Exception:
         pass
-    return write_memory_card(root, project=name)
+    return write_memory_card(root, project=name, session_id=session_id)
 
 
 def _log(root: Path, line: str) -> None:
@@ -96,7 +120,7 @@ def _log(root: Path, line: str) -> None:
         pass
 
 
-def run(event: str, root: Path | None = None) -> int:
+def run(event: str, root: Path | None = None, session_id: str = "") -> int:
     root = root or _root()
     event = event if event in {"turn", *END_EVENTS} else "turn"
     card = memory_card_path(root)
@@ -105,7 +129,7 @@ def run(event: str, root: Path | None = None) -> int:
     if needs_update:
         print("memory updating", flush=True)
         try:
-            card = refresh_card(root)
+            card = refresh_card(root, session_id)
             state = "updated"
         except Exception as exc:
             state = f"update-failed:{type(exc).__name__}"
@@ -125,7 +149,7 @@ def main(argv: list[str] | None = None) -> int:
             event = args[i + 1].strip().lower()
     elif args and not args[0].startswith("-"):
         event = args[0].strip().lower()
-    return run(event)
+    return run(event, session_id=hook_session_id())
 
 
 if __name__ == "__main__":
