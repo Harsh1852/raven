@@ -57,6 +57,11 @@ MAX_LIVE_DECISIONS = 10  # per project; replaced ones are shown only when a show
 
 
 def _node_id(rel: str) -> str:
+    rel = rel.strip()
+    # frontmatter `related:` may be written as [[target]] or "[[target]]"
+    rel = rel.strip("\"'")
+    if rel.startswith("[[") and rel.endswith("]]"):
+        rel = rel[2:-2]
     rel = rel.replace("\\", "/").lstrip("./")
     if rel.endswith(".md"):
         rel = rel[:-3]
@@ -283,6 +288,22 @@ def build_graph(project_filter: str | None = None, session_days: int | None = 30
             "icon": icon,
         }
 
+    def ensure_stub(target: str) -> None:
+        """Placeholder node for a link target, typed by its folder prefix."""
+        if target in nodes:
+            return
+        ttype = "unknown"
+        for prefix, kind in (
+            ("projects/", "project"),
+            ("concepts/", "concept"),
+            ("decisions/", "decision"),
+            ("sessions/", "session"),
+        ):
+            if target.startswith(prefix):
+                ttype = kind
+                break
+        add_node(target, ttype, f"{target}.md", label=target.split("/")[-1])
+
     for ntype, folder in TYPE_DIRS.items():
         if not folder.exists():
             continue
@@ -332,18 +353,9 @@ def build_graph(project_filter: str | None = None, session_days: int | None = 30
                 if target.startswith("#"):
                     continue
                 link_refs.append((rel_id, target))
-                # ensure target node stub
-                if target not in nodes:
-                    ttype = "unknown"
-                    if target.startswith("projects/"):
-                        ttype = "project"
-                    elif target.startswith("concepts/"):
-                        ttype = "concept"
-                    elif target.startswith("decisions/"):
-                        ttype = "decision"
-                    elif target.startswith("sessions/"):
-                        ttype = "session"
-                    add_node(target, ttype, f"{target}.md", label=target.split("/")[-1])
+                if target == rel_id:  # a note linking to itself is not an edge
+                    continue
+                ensure_stub(target)
                 edges.append(
                     {"source": rel_id, "target": target, "rel": "wikilink"}
                 )
@@ -351,11 +363,15 @@ def build_graph(project_filter: str | None = None, session_days: int | None = 30
             if meta.get("related"):
                 for part in re.split(r"[, ]+", meta["related"]):
                     t = _node_id(part)
-                    if t:
-                        link_refs.append((rel_id, t))
-                        edges.append(
-                            {"source": rel_id, "target": t, "rel": "related"}
-                        )
+                    if not t or t.startswith("#"):
+                        continue
+                    link_refs.append((rel_id, t))
+                    if t == rel_id:
+                        continue
+                    ensure_stub(t)  # same as wikilinks: every edge end is a node
+                    edges.append(
+                        {"source": rel_id, "target": t, "rel": "related"}
+                    )
 
     # Links whose target note does not exist on disk (checked against the vault, not the graph).
     dangling: list[dict] = []
@@ -383,13 +399,11 @@ def build_graph(project_filter: str | None = None, session_days: int | None = 30
             known.add(repo["name"].casefold())
 
     # Attach vibe-coder icons (data-URI + emoji) for dashboard / exporters
+    # icons.py sits next to this file (it was kg_icons.py before the dashboard/ move).
     try:
-        from kg_icons import enrich_node  # type: ignore
+        from icons import enrich_node  # type: ignore
     except ImportError:
-        try:
-            from scripts.kg_icons import enrich_node  # type: ignore
-        except ImportError:
-            enrich_node = None  # type: ignore
+        enrich_node = None  # type: ignore
 
     # A session note repeats [[projects/x]] once per turn: merge identical edges, keep how many there were.
     merged: dict[tuple[str, str, str], dict] = {}

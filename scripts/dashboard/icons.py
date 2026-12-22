@@ -13,8 +13,8 @@ import re
 from pathlib import Path
 from typing import Optional
 
-# Resolve icons next to repo root (scripts/../assets/kg-icons)
-_ICON_DIR = Path(__file__).resolve().parent.parent / "assets" / "kg-icons"
+# Icons live at the repo root: scripts/dashboard/icons.py → ../../assets/kg-icons
+_ICON_DIR = Path(__file__).resolve().parents[2] / "assets" / "kg-icons"
 
 # node type → default icon key
 TYPE_ICONS = {
@@ -28,6 +28,9 @@ TYPE_ICONS = {
     "symbol": "code",
     "unknown": "unknown",
 }
+
+# node types whose icon comes from keywords first, type icon as fallback
+_KEYWORD_FIRST_TYPES = {"concept", "unknown"}
 
 # keyword in id/label/path → icon (first match wins; order matters)
 KEYWORD_ICONS: list[tuple[re.Pattern, str]] = [
@@ -158,7 +161,9 @@ def resolve_icon_key(
         if load_svg(ex) or ex in EMOJI:
             return ex
     nt = (ntype or "").lower()
-    if nt in TYPE_ICONS:
+    # Concepts and unlabelled stubs are where a keyword says more than the type
+    # ("login-flow" → login). Every other known type keeps its own icon.
+    if nt in TYPE_ICONS and nt not in _KEYWORD_FIRST_TYPES:
         return TYPE_ICONS[nt]
     blob = " ".join(
         [

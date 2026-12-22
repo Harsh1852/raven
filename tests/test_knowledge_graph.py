@@ -56,22 +56,37 @@ class TestGraphBuild(unittest.TestCase):
                 "---\ntype: session\nproject: fin-processor\n---\n"
                 "[[projects/fin-processor]]\n"
             )
+            # TYPE_DIRS holds the folder paths from import time, so it is the one to patch.
+            # ensure_dirs would otherwise create folders in the real ~/RavenVault.
+            folders = {
+                "project": vault / "projects",
+                "concept": vault / "concepts",
+                "decision": vault / "decisions",
+                "session": vault / "sessions",
+            }
             with mock.patch.object(knowledge_graph, "VAULT", vault), mock.patch.object(
-                knowledge_graph, "PROJECTS", vault / "projects"
-            ), mock.patch.object(
-                knowledge_graph, "CONCEPTS", vault / "concepts"
-            ), mock.patch.object(
-                knowledge_graph, "DECISIONS", vault / "decisions"
-            ), mock.patch.object(
-                knowledge_graph, "SESSIONS", vault / "sessions"
+                knowledge_graph, "TYPE_DIRS", folders
             ), mock.patch.object(
                 knowledge_graph, "GRAPH_DIR", vault / "graph"
+            ), mock.patch.object(
+                knowledge_graph, "ensure_dirs", lambda: None
+            ), mock.patch.object(
+                knowledge_graph, "list_local_git_repos", lambda *a, **k: []
             ):
                 g = knowledge_graph.build_graph(
                     project_filter="fin-processor", session_days=None
                 )
-            self.assertGreaterEqual(len(g["nodes"]), 6)
-            self.assertGreaterEqual(len(g["edges"]), 5)
+            self.assertEqual(
+                {n["id"] for n in g["nodes"]},
+                {
+                    "projects/fin-processor",
+                    "concepts/workspace",
+                    "concepts/cards",
+                    "decisions/adr-1",
+                    "sessions/2026-08-03-fin-processor",
+                },
+            )
+            self.assertEqual(len(g["edges"]), 6)
 
 
 HUB_WITH_DECISIONS = (
@@ -196,6 +211,35 @@ class TestDecisionGraph(unittest.TestCase):
                 knowledge_graph.main()
             self.assertFalse((vault / "graph" / "knowledge-graph.json").exists())
 
+    def test_self_links_and_related_targets(self):
+        hub = "---\ntype: project\nname: wardrobe\n---\n# w\n"
+        with tempfile.TemporaryDirectory() as td:
+            vault = self._vault(td, hub)
+            (vault / "concepts" / "login-flow.md").write_text(
+                "---\ntype: concept\nrelated: concepts/ghost, [[projects/wardrobe]], concepts/login-flow\n---\n"
+                "[[concepts/login-flow]] [[projects/wardrobe]]\n",
+                encoding="utf-8",
+            )
+            g = self._build(vault)
+        ids = {n["id"] for n in g["nodes"]}
+        self.assertFalse([e for e in g["edges"] if e["source"] == e["target"]])
+        self.assertFalse([e for e in g["edges"] if e["target"] not in ids])
+        self.assertIn(("concepts/login-flow", "projects/wardrobe", "related"), self._keys(g))
+        self.assertNotIn("[[projects/wardrobe]]", ids)
+        self.assertEqual(
+            g["dangling"], [{"source": "concepts/login-flow", "target": "concepts/ghost"}]
+        )
+
+    def test_json_nodes_carry_icons(self):
+        hub = "---\ntype: project\nname: wardrobe\n---\n# w\n[[concepts/login-flow]]\n"
+        with tempfile.TemporaryDirectory() as td:
+            g = self._build(self._vault(td, hub))
+        nodes = {n["id"]: n for n in g["nodes"]}
+        for n in nodes.values():
+            self.assertTrue(n.get("icon_data_uri", "").startswith("data:image/svg+xml"))
+        self.assertEqual(nodes["projects/wardrobe"]["icon"], "project")
+        self.assertEqual(nodes["concepts/login-flow"]["icon"], "login")
+
     def test_briefing_says_what_replaced_what(self):
         with tempfile.TemporaryDirectory() as td:
             g = self._build(self._vault(td, HUB_WITH_DECISIONS))
@@ -205,6 +249,22 @@ class TestDecisionGraph(unittest.TestCase):
         text = json.dumps(briefings["decisions/wardrobe-D2"])
         self.assertIn("D2 is live; replaces D1", text)
         self.assertIn("D1 is replaced by D2", json.dumps(briefings["decisions/wardrobe-D1"]))
+
+
+class TestIcons(unittest.TestCase):
+    def test_svg_folder_is_found(self):
+        import icons
+
+        self.assertTrue(icons.icon_dir().is_dir(), icons.icon_dir())
+        self.assertIn("<svg", icons.load_svg("project"))
+
+    def test_keywords_only_override_concepts(self):
+        import icons
+
+        self.assertEqual(icons.resolve_icon_key(ntype="concept", label="login-flow"), "login")
+        self.assertEqual(icons.resolve_icon_key(ntype="concept", label="workspace"), "concept")
+        self.assertEqual(icons.resolve_icon_key(ntype="session", node_id="sessions/2026-12-22-raven-vault"), "session")
+        self.assertEqual(icons.resolve_icon_key(ntype="concept", label="x", explicit="money"), "money")
 
 
 class TestParseDecisions(unittest.TestCase):
