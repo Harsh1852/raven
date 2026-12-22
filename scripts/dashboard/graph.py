@@ -41,12 +41,19 @@ from vault_common import (  # noqa: E402
     parse_frontmatter,
 )
 
+try:
+    from decision import parse_decisions  # noqa: E402
+except ImportError:  # decision.py not present in this checkout: graph builds without decisions
+    parse_decisions = None  # type: ignore
+
 TYPE_DIRS = {
     "project": PROJECTS,
     "concept": CONCEPTS,
     "decision": DECISIONS,
     "session": SESSIONS,
 }
+
+MAX_LIVE_DECISIONS = 10  # per project; replaced ones are shown only when a shown decision points at them
 
 
 def _node_id(rel: str) -> str:
@@ -178,10 +185,76 @@ def _scan_local_repos(max_depth: int) -> list[dict]:
     return sorted(found.values(), key=lambda item: item["name"].casefold())
 
 
+def _link_target_exists(target: str) -> bool:
+    """True when a [[target]] points at a real file in the vault.
+
+    Checks the disk, not the graph: sessions older than the window are not nodes
+    but their notes still exist. A bare [[name]] is looked up in the four note folders.
+    """
+    base = target.split("#", 1)[0].strip()
+    if not base:
+        return True
+    candidates = [VAULT / f"{base}.md", VAULT / base]
+    if "/" not in base:
+        candidates += [folder / f"{base}.md" for folder in TYPE_DIRS.values()]
+    try:
+        return any(c.is_file() for c in candidates)
+    except OSError:
+        return True  # cannot tell: do not report
+
+
+def _decision_nodes(project: str, hub_rel: str, hub_text: str) -> tuple[list[dict], list[dict]]:
+    """Decision nodes and edges for one project hub. Returns ([], []) when there is nothing to show."""
+    if parse_decisions is None:
+        return [], []
+    try:
+        rows = parse_decisions(hub_text)
+    except Exception:
+        return [], []
+    if not rows:
+        return [], []
+    by_id = {r["id"]: r for r in rows}
+    live = sorted((r for r in rows if not r["struck"]), key=lambda r: -r["id"])[:MAX_LIVE_DECISIONS]
+    shown = {r["id"]: r for r in live}
+    for r in live:  # a shown decision keeps the one it replaced, so the chain stays readable
+        old = by_id.get(r["replaces"]) if r["replaces"] is not None else None
+        if old is not None:
+            shown.setdefault(old["id"], old)
+    hub_id = f"projects/{project}"
+    nodes: list[dict] = []
+    edges: list[dict] = []
+    for did in sorted(shown, reverse=True):
+        r = shown[did]
+        nid = f"decisions/{project}-D{did}"
+        status = "replaced" if r["struck"] else "live"
+        text = r["text"]
+        nodes.append({
+            "id": nid,
+            "label": f"D{did}: {text[:60]}" + ("…" if len(text) > 60 else ""),
+            "type": "decision",
+            "path": hub_rel,
+            "tags": ["decision", status],
+            "icon": None,
+            "decision_id": f"D{did}",
+            "status": status,
+            "date": r["date"],
+            "text": text,
+            "replaces": f"D{r['replaces']}" if r["replaces"] is not None else None,
+            "replaced_by": f"D{r['replaced_by']}" if r["replaced_by"] is not None else None,
+        })
+        edges.append({"source": hub_id, "target": nid, "rel": "decision"})
+        old_id = r["replaces"]
+        if old_id is not None and old_id in shown:
+            # arrow runs old -> new: "D33 is replaced by D35"
+            edges.append({"source": f"decisions/{project}-D{old_id}", "target": nid, "rel": "replaced_by"})
+    return nodes, edges
+
+
 def build_graph(project_filter: str | None = None, session_days: int | None = 30) -> dict:
     ensure_dirs()
     nodes: dict[str, dict] = {}
     edges: list[dict] = []
+    link_refs: list[tuple[str, str]] = []  # (source note, [[target]]) as written, for the broken-link check
 
     def add_node(
         nid: str,
@@ -245,6 +318,12 @@ def build_graph(project_filter: str | None = None, session_days: int | None = 30
                 tags=tags or [ntype_final],
                 icon=meta.get("icon"),
             )
+            if ntype == "project":
+                hub_rel = str(path.relative_to(VAULT)) if str(path).startswith(str(VAULT)) else str(path)
+                d_nodes, d_edges = _decision_nodes(path.stem, hub_rel, text)
+                for dn in d_nodes:
+                    nodes.setdefault(dn["id"], dn)
+                edges.extend(d_edges)
             for link in extract_wikilinks(text):
                 target = _node_id(link)
                 if not target:
@@ -252,6 +331,7 @@ def build_graph(project_filter: str | None = None, session_days: int | None = 30
                 # skip anchors only
                 if target.startswith("#"):
                     continue
+                link_refs.append((rel_id, target))
                 # ensure target node stub
                 if target not in nodes:
                     ttype = "unknown"
@@ -272,9 +352,20 @@ def build_graph(project_filter: str | None = None, session_days: int | None = 30
                 for part in re.split(r"[, ]+", meta["related"]):
                     t = _node_id(part)
                     if t:
+                        link_refs.append((rel_id, t))
                         edges.append(
                             {"source": rel_id, "target": t, "rel": "related"}
                         )
+
+    # Links whose target note does not exist on disk (checked against the vault, not the graph).
+    dangling: list[dict] = []
+    seen_refs: set[tuple[str, str]] = set()
+    for source, target in link_refs:
+        if (source, target) in seen_refs:
+            continue
+        seen_refs.add((source, target))
+        if not _link_target_exists(target):
+            dangling.append({"source": source, "target": target})
 
     # Local clones that never got a RavenVault hub still appear as project nodes.
     if not project_filter:
@@ -300,6 +391,16 @@ def build_graph(project_filter: str | None = None, session_days: int | None = 30
         except ImportError:
             enrich_node = None  # type: ignore
 
+    # A session note repeats [[projects/x]] once per turn: merge identical edges, keep how many there were.
+    merged: dict[tuple[str, str, str], dict] = {}
+    for e in edges:
+        key = (e["source"], e["target"], e["rel"])
+        if key in merged:
+            merged[key]["count"] += 1
+        else:
+            merged[key] = {**e, "count": 1}
+    edges = list(merged.values())
+
     node_list = list(nodes.values())
     if enrich_node:
         node_list = [enrich_node(n) for n in node_list]
@@ -310,7 +411,18 @@ def build_graph(project_filter: str | None = None, session_days: int | None = 30
         "session_days": session_days,
         "nodes": node_list,
         "edges": edges,
+        "dangling": dangling,
     }
+
+
+def format_dangling(graph: dict) -> str:
+    """Plain-text broken-link report. Informational only."""
+    rows = graph.get("dangling") or []
+    if not rows:
+        return "No broken links."
+    lines = [f"{len(rows)} broken link(s): the target note does not exist"]
+    lines += [f"  {r['source']} -> [[{r['target']}]]" for r in rows]
+    return "\n".join(lines)
 
 
 def write_graph(graph: dict, out: pathlib.Path | None = None) -> pathlib.Path:
@@ -330,9 +442,17 @@ def main() -> None:
     ap.add_argument("--days", type=int, default=30, help="Session node window (default 30)")
     ap.add_argument("--all-sessions", action="store_true", help="Include all sessions")
     ap.add_argument("--stdout", action="store_true")
+    ap.add_argument(
+        "--check-links",
+        action="store_true",
+        help="Print links to notes that do not exist, then exit 0. Writes nothing.",
+    )
     args = ap.parse_args()
     days = None if args.all_sessions else args.days
     g = build_graph(project_filter=args.project, session_days=days)
+    if args.check_links:
+        print(format_dangling(g))
+        return
     if args.stdout:
         print(json.dumps(g, indent=2))
     else:

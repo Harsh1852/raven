@@ -736,7 +736,7 @@ def write_memory_card(
             f"python3 scripts/memory/memory-search.py \"<words>\" "
             f"(read-only; plugin-only project: use ${{CLAUDE_PLUGIN_ROOT}}/scripts/memory/memory-search.py; "
             f"see docs/MEMORY-VERBS.md).\n"
-            f"- Only when the user asks to record a decision: "
+            f"- Record a decision only if the user asks, or after you list it and they say yes; never silently: "
             f"python3 scripts/memory/decision.py add \"<text>\" | supersede D<n> \"<text>\" "
             f"(plugin-only project: use ${{CLAUDE_PLUGIN_ROOT}}/scripts/memory/decision.py; "
             f"see docs/MEMORY-VERBS.md).\n"

@@ -1974,8 +1974,21 @@ def build_node_briefings(graph: dict, metrics: dict, metadata: dict) -> dict:
         oq = "; ".join(sections.get("open_questions") or [])[:180]
         st = "; ".join(sections.get("current_state") or [])[:180]
         note_line = (plain[:200] + "…") if plain and len(plain) > 200 else (plain or "no note body yet")
+        decision_line = ""
+        if n.get("decision_id"):
+            # Decision nodes come from one line in the project hub, so show that line, not the whole hub.
+            note_line = n.get("text") or note_line
+            if n.get("status") == "replaced":
+                decision_line = f"• {n['decision_id']} is replaced" + (
+                    f" by {n['replaced_by']}\n" if n.get("replaced_by") else "\n"
+                )
+            else:
+                decision_line = f"• {n['decision_id']} is live" + (
+                    f"; replaces {n['replaces']}\n" if n.get("replaces") else "\n"
+                )
         guru = (
             f"• What: '{label}' — {ntype} note in vault memory (not a live monitor)\n"
+            f"{decision_line}"
             f"• Repo: {proj or 'unscoped'}\n"
             f"{('• Open questions: ' + oq + chr(10)) if oq else ''}"
             f"{('• Current state: ' + st + chr(10)) if st else ''}"
@@ -2507,7 +2520,7 @@ def render_knowledge_graph_section(
         const a = pos[e.from], b = pos[e.to];
         if (!a || !b) return '';
         return '<line x1="'+a.x+'" y1="'+a.y+'" x2="'+b.x+'" y2="'+b.y+
-          '" stroke="#475569" stroke-width="1.2" />';
+          '" stroke="#475569" stroke-width="1.2"><title>'+esc(e.title || '')+'</title></line>';
       }}).join('');
       let nodesSvg = nodesArr.map(function(node) {{
         const p = pos[node.id];
@@ -2555,8 +2568,13 @@ def render_knowledge_graph_section(
         iconUri: n.icon_data_uri || ''
       }}));
       const idset = new Set(nodesArr.map(n => n.id));
+      // Hover text for an edge: "<from> replaces <to>", with a count when the link repeats.
+      const REL_WORDS = {{ replaced_by: 'is replaced by', decision: 'has decision', wikilink: 'links to', related: 'is related to' }};
+      const shortId = id => String(id).split('/').pop();
       const edgesArr = (GRAPH.edges || []).filter(e => idset.has(e.source) && idset.has(e.target)).map((e,i) => ({{
-        id: i, from: e.source, to: e.target, arrows: 'to', color: {{ color:'#475569' }}
+        id: i, from: e.source, to: e.target, arrows: 'to', color: {{ color:'#475569' }},
+        title: shortId(e.source) + ' ' + (REL_WORDS[e.rel] || e.rel || 'links to') + ' ' + shortId(e.target) +
+               (e.count > 1 ? ' (x' + e.count + ')' : '')
       }}));
 
       // Node list ALWAYS works (offline) — icons first for vibe coders

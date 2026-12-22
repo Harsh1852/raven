@@ -65,6 +65,56 @@ def parse_id(raw: str) -> int:
     return int(m.group(1))
 
 
+_STRUCK_RE = re.compile(r"^~~(.*)~~(?: · replaced by D(\d+))?\s*$")
+
+
+def parse_decisions(hub_text: str) -> list[dict]:
+    """Read the lines under '## Key decisions'. Read-only; skips lines it cannot parse.
+
+    Each row: id, date, text, src, replaces, struck, replaced_by. Order follows the hub
+    (newest first).
+    """
+    m = _HEADING_RE.search(hub_text or "")
+    if m is None:
+        return []
+    nxt = _NEXT_HEADING_RE.search(hub_text, m.end())
+    body = hub_text[m.end(): nxt.start() if nxt else len(hub_text)]
+    rows: list[dict] = []
+    for raw in body.split("\n"):
+        line = raw.strip()
+        if not line.startswith("- "):
+            continue
+        rest = line[2:].strip()
+        struck, replaced_by = False, None
+        sm = _STRUCK_RE.match(rest)
+        if sm:
+            struck, rest = True, sm.group(1)
+            replaced_by = int(sm.group(2)) if sm.group(2) else None
+        parts = [p.strip() for p in rest.split(" · ")]
+        idm = re.fullmatch(r"D(\d+)", parts[0]) if parts else None
+        if not idm or len(parts) < 3:
+            continue
+        src, replaces, text_parts = None, None, []
+        for p in parts[2:]:
+            rm = re.fullmatch(r"replaces D(\d+)", p)
+            if p.startswith("src: "):
+                src = p[5:].strip()
+            elif rm:
+                replaces = int(rm.group(1))
+            else:
+                text_parts.append(p)
+        rows.append({
+            "id": int(idm.group(1)),
+            "date": parts[1],
+            "text": " · ".join(text_parts),
+            "src": src,
+            "replaces": replaces,
+            "struck": struck,
+            "replaced_by": replaced_by,
+        })
+    return rows
+
+
 def apply_decision(
     hub_text: str,
     text: str,

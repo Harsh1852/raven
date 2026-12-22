@@ -12,6 +12,7 @@ A small, stable list of things the agent can do with project memory. A verb mark
 ## Rules
 
 - Run `remember`, `supersede` and `recall` **only when the user asks**. They never run on their own, and they make no model call.
+- The agent may **suggest**: if it notices decisions nobody recorded, it lists them and asks. It records only after the user says yes, never silently. The card's rule line says so. This is an instruction to the agent, not something the script can enforce.
 - Add `--dry-run` to see the line without writing it. Add `--project <name>` to pick a hub other than the current repo's.
 
 ## Where a decision is stored
@@ -55,6 +56,13 @@ Read-only keyword search. No index, no model call, no network, nothing is writte
 - **Output:** the top 8 (`--limit N`), each as `[n] kind path:line  text` with the text cut at 200 characters, then `(+N more matches not shown; use --limit)` when there are more. Files that could not be read or were over 512 KB are listed as a `note:`.
 - **Secrets:** printed lines go through the same masker as the writes (`[REDACTED:<label>]`). If the masker is missing, nothing is printed.
 - **Exit codes:** `0` results, `1` searched and nothing matched, `2` bad input (empty query, bad `--limit`), `3` unavailable: no vault, no notes for that project (check `--project`), every file unreadable, or masker missing. Exit 3 means nothing was searched, which is different from "no results".
+
+## Vault graph (dashboard only)
+
+The vault graph (`scripts/dashboard/graph.py`, shown on the dashboard) is built from the notes in `~/RavenVault` each time. Agents do not read it, and memory search does not use it. It reads the hubs and writes nothing to them.
+
+- **Decisions:** each project hub's `## Key decisions` lines become `decision` nodes (`decisions/<project>-D<n>`), linked to the project (`rel: decision`). A replaced decision gets a `replaced_by` edge pointing to the decision that replaced it (arrow runs old → new). Per project, the newest 10 live decisions are shown, plus any replaced decision a shown one points at (`MAX_LIVE_DECISIONS`). The dashboard's click panel says "D2 is live; replaces D1" or "D1 is replaced by D2".
+- **Broken links:** `python3 scripts/dashboard/graph.py --check-links` prints links whose target note does not exist (checked on disk, so old sessions outside the 30-day window are not reported). It writes nothing and always exits 0. The JSON export carries the same list as `dangling`.
 
 ## Not covered
 
