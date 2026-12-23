@@ -78,22 +78,61 @@ def card_state(card: Path) -> str:
 _SESSION_ID_RE = re.compile(r"[A-Za-z0-9._-]{1,64}")
 
 
-def hook_session_id() -> str:
-    """The session id from the hook payload on stdin, or "".
+def hook_payload() -> dict:
+    """The hook payload on stdin, or {}.
 
     Only read when hook-run.py started this script as a hook. Any other caller
     (raven-first, a git hook, a terminal) may hold stdin open forever, so it is
-    never read there. Anything odd in the payload gives "": the card then says
-    (none), which is better than a made-up value.
+    never read there.
     """
     if os.environ.get("RAVEN_HOOK_RUN") != Path(__file__).name:
-        return ""
+        return {}
     try:
         data = json.loads(sys.stdin.read() or "{}")
     except Exception:
-        return ""
-    sid = data.get("session_id") if isinstance(data, dict) else ""
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def hook_session_id(payload: dict | None = None) -> str:
+    """The session id from the hook payload, or "". Anything odd gives "": the card
+    then says (none), which is better than a made-up value."""
+    data = hook_payload() if payload is None else payload
+    sid = data.get("session_id")
     return sid if isinstance(sid, str) and _SESSION_ID_RE.fullmatch(sid) else ""
+
+
+def ask_fallback(root: Path) -> str:
+    """Start of a turn: proposals nobody was asked about yet (the Stop hook could not ask:
+    an interrupted turn, the stop-hook cap, or a host without Stop hooks). Marks them asked
+    and returns the instruction for the agent ("" when there is nothing to ask). Fail-soft."""
+    try:
+        import datetime as _dt
+
+        import decision as dec
+        import decision_capture as cap
+        from vault_common import PROJECTS, hub_lock, read_text_exact, snapshot_hub, write_text_exact
+
+        cfg = cap.settings(root)
+        if cfg["auto"] != "propose" or cfg["ask"] != "now":
+            return ""
+        name = manifest_project_name(root) or "raven"
+        hub = PROJECTS / f"{name}.md"
+        if not hub.is_file():
+            return ""
+        with hub_lock(hub):
+            text, encoding, newline = read_text_exact(hub)
+            rows = dec.unasked(text)
+            if not rows:
+                return ""
+            today = _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%d")
+            new = dec.mark_asked(text, [r["id"] for r in rows], date=today)
+            if snapshot_hub(hub, name) is None:
+                return ""
+            write_text_exact(hub, new, encoding, newline)
+        return cap.ask_instruction(rows).replace("Before ending this turn", "Before starting on this request")
+    except Exception:  # HubLocked, encoding, anything: the card still works, ask next turn
+        return ""
 
 
 def refresh_card(root: Path, session_id: str = "") -> Path:
@@ -120,9 +159,14 @@ def _log(root: Path, line: str) -> None:
         pass
 
 
-def run(event: str, root: Path | None = None, session_id: str = "") -> int:
+def run(event: str, root: Path | None = None, session_id: str = "", payload: dict | None = None) -> int:
     root = root or _root()
     event = event if event in {"turn", *END_EVENTS} else "turn"
+    if event == "turn":
+        ask = ask_fallback(root)
+        if ask:  # UserPromptSubmit stdout reaches the agent as context
+            print(ask, flush=True)
+            _log(root, "memory: asked about unconfirmed decision(s) at the start of the turn")
     card = memory_card_path(root)
     state = card_state(card)
     needs_update = event in END_EVENTS or state != "fresh"
@@ -149,7 +193,8 @@ def main(argv: list[str] | None = None) -> int:
             event = args[i + 1].strip().lower()
     elif args and not args[0].startswith("-"):
         event = args[0].strip().lower()
-    return run(event, session_id=hook_session_id())
+    payload = hook_payload()
+    return run(event, session_id=hook_session_id(payload), payload=payload)
 
 
 if __name__ == "__main__":

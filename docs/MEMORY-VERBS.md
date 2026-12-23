@@ -7,11 +7,17 @@ A small, stable list of things the agent can do with project memory. A verb mark
 | remember | built | `python3 scripts/memory/decision.py add "<text>" [--src <commit>]` |
 | supersede | built | `python3 scripts/memory/decision.py supersede D<n> "<text>" [--src <commit>]` |
 | recall | built | `python3 scripts/memory/memory-search.py "<words>" [--limit N] [--any] [--project P] [--all-projects]` |
+| confirm | built | `python3 scripts/memory/decision.py confirm P<n> [--text "<words>"] [--supersedes D<n>] [--src <commit>]` |
+| reject | built | `python3 scripts/memory/decision.py reject P<n>` |
+| propose | built | `python3 scripts/memory/decision.py propose "<text>" [--asked] [--via agent\|words]` (the agent, when it hears a decision) |
+| expire | built | `python3 scripts/memory/decision.py expire [--days N]` (the capture also does this every turn) |
+| export | built | `python3 scripts/memory/decision.py export [--project P \| --all-projects] [--dry-run]` |
 | delta | planned, not built, not yet defined | |
 
 ## Rules
 
-- Run `remember`, `supersede` and `recall` **only when the user asks**. They never run on their own, and they make no model call.
+- Run `remember`, `supersede`, `confirm`, `reject` and `recall` **only when the user asks**. They make no model call.
+- Decisions you state are *proposed* (by the agent, or by the phrase rules at the end of the turn) and you are asked once (see "Proposed decisions"). A proposal is not a decision: it never reaches `## Key decisions` without your yes.
 - The agent may **suggest**: if it notices decisions nobody recorded, it lists them and asks. It records only after the user says yes, never silently. The card's rule line says so. This is an instruction to the agent, not something the script can enforce.
 - Add `--dry-run` to see the line without writing it. Add `--project <name>` to pick a hub other than the current repo's.
 
@@ -32,6 +38,82 @@ One line under `## Key decisions` in `~/RavenVault/projects/<project>.md`, newes
 
 - Nothing is deleted. Replaced lines stay in the hub but are hidden from the memory card.
 - Ids only go up: a new decision gets the highest id in the section plus one, struck lines included.
+
+### The decision note
+
+After every `add` / `supersede`, each numbered hub line is also written as a note, `~/RavenVault/decisions/<project>-D<n>.md`, so the vault graph and Obsidian see it:
+
+```
+---
+type: decision
+name: "D3 · chose X because Y"
+title: "chose X because Y"
+project: <project>
+id: D3
+date: 2026-12-14
+status: live            # replaced, once a later decision supersedes it
+src: <commit>           # only with --src
+replaces: D1            # or replaced_by: D4 on the old note
+source: hub-key-decisions
+tags: [decision, raven]
+---
+# D3 · chose X because Y
+
+[[projects/<project>]]
+Replaces [[decisions/<project>-D1]]
+```
+
+- **The hub line is the record.** The note is a copy: the memory card reads the hub, and `memory-search.py` skips notes marked `source: hub-key-decisions` so a decision is not found twice. Edit the hub line, then run `export`; editing the note alone changes nothing that lasts.
+- **`export`** writes the notes from the hub lines: use it once to backfill decisions recorded before notes existed, and after editing hub lines by hand. Unchanged notes are not rewritten, so running it again is harmless. Hand-typed bullets without the `D<n> · <date> ·` format get no note.
+- **Never deleted.** A note whose hub line is gone is listed by `export` and left alone.
+- The note text goes through the same secret masking as the hub line. If masking is unavailable, no note is written.
+- If the hub line was written but a note was not, `decision.py` still exits 0 and prints the `export` command to run.
+- Only the newer note links to the older one, so the graph draws one edge per replacement.
+- `knowledge-extract.py` no longer writes decision stubs: decisions are recorded only through `decision.py`, when the user asks.
+
+## Proposed decisions (agent rule + phrase rules, asked once)
+
+A decision you state in any wording becomes a **proposal** (`P<n>`), and you are asked once whether to record it. Nothing reaches `## Key decisions` without your yes.
+
+**Two ways a proposal is made**
+
+| | Agent rule (main) | Phrase rules (safety net) |
+|---|---|---|
+| Who | The agent, from the card's rule | `knowledge-extract.py` (Stop hook), via `scripts/memory/decision_capture.py` |
+| Catches | Any wording, in context: "Postgres it is", "keep logs 14 days", "React, not Vue", "yes, option B", a button you picked | Fixed wording in your own prompts: "we decided (not) to", "we agreed to", "let's go with", "we'll go with", "use X instead of Y", "we're switching to", "decision: …", "from now on, …" |
+| Writes | `decision.py propose "<one plain sentence>" --asked` (`via: agent`) | The sentence as you wrote it (`via: words`) |
+| Asks you | In the same reply (no extra model call) | The Stop hook blocks the end of the turn (exit 2) so the agent asks before ending |
+
+The phrase rules read only your prompts not read before (per session, `.raven/memory/capture-state.json`); never tool results (so not button answers; the agent rule covers those), injected `<system-reminder>`/command blocks, pasted content, quoted lines or code. They also skip a prompt after which the agent ran a decision command (`decision.py propose/confirm/supersede/reject/add`): the agent handled it, and its own wording would otherwise get a near-duplicate proposal. They skip questions and undecided wording ("should we", "haven't decided", "if we decide", "maybe", "they decided"), and take at most 3 a turn.
+
+**One proposal per decision:** `propose` refuses text the hub already holds, as a decision or a proposal in any state (`already decided as D2`, `already proposed as P3 (rejected)`); the phrase rules skip it the same way. A rejected proposal is never proposed again.
+
+**The line:**
+```
+- P4 · 2026-12-23 · Keep application logs for 14 days · via: agent · asked: 2026-12-23
+- P5 · 2026-12-23 · Let's go with Postgres for orders. · via: words · session: <id> · asked: 2026-12-23
+```
+`asked:` is set when you have been asked, by the agent (`--asked`) or by the hook; a proposal is asked about once.
+
+**End of the turn** (all Stop hooks run in parallel): `knowledge-extract.py` writes concept links and new proposals in **one** hub write, then, if any open proposal has no `asked:` (and `stop_hook_active` is not set), marks them asked and exits **2** with the question on stderr. Claude Code then does not end the turn: the agent asks you (*Record as decision / Change wording / Drop it*), and the next Stop finds nothing new and exits 0.
+
+**If it cannot ask then** (you interrupted the turn, Claude Code's limit of 8 blocks in a row, or a host without Stop hooks): at your next prompt `memory-card-hook.py --event turn` prints the question for the agent ("Before starting on this request, ask …") and marks it asked.
+
+**Conflicts:** if a proposal contradicts a live decision on the card (MySQL vs. a recorded Postgres), the agent says which one and offers *Record, replacing D<n>* (`confirm P<n> --supersedes D<n>`), so two contradicting decisions are not both live. Spotting the conflict is the agent's judgement; the scripts do not compare meanings.
+
+**Your answer:** `confirm P<n>` records it as the next `D` (`· from P<n>`; the P line becomes `~~…~~ · confirmed as D<n>`), optionally in other words (`--text`) or replacing a decision (`--supersedes D<n>`), in one hub write. `reject P<n>` strikes it (`· rejected`). Ignored: it stays on the card as unconfirmed, is never asked again, and after `expire_days` is struck as `expired`; `confirm` still works on it later. Nothing is deleted.
+
+**Hub lock:** the Stop hooks that rewrite the hub (`obsidian-log` via `update_hub_recent_session`, `knowledge-extract`, and `decision.py`) do read-change-write under `vault_common.hub_lock` (a lock file in `projects/.locks/`; wait up to 5 s; a lock older than 60 s is from a crashed writer and is taken over). A writer that cannot get the lock skips its write that turn; the phrase rules then read the same prompts again next turn.
+
+**Elsewhere:** the card shows up to 3 open proposals under `## Unconfirmed decisions`. Search labels them `decision (proposed)` / `proposal (closed)`. The graph draws open ones as `P<n> (proposed) · …` and hides closed ones.
+
+**Settings** (`.raven/decisions.json`):
+
+| Key | Values | Default |
+|---|---|---|
+| `auto` | `propose`; `record` (phrase rules write `D` directly, no confirmation: main's behaviour, opt-in); `off` (no capture; the card goes back to "record only when asked") | `propose` |
+| `ask` | `now` (block and ask at the end of the turn); `card` (wait on the card) | `now` |
+| `expire_days` | number | `14` |
 
 ## What the card shows
 
@@ -57,11 +139,25 @@ Read-only keyword search. No index, no model call, no network, nothing is writte
 - **Secrets:** printed lines go through the same masker as the writes (`[REDACTED:<label>]`). If the masker is missing, nothing is printed.
 - **Exit codes:** `0` results, `1` searched and nothing matched, `2` bad input (empty query, bad `--limit`), `3` unavailable: no vault, no notes for that project (check `--project`), every file unreadable, or masker missing. Exit 3 means nothing was searched, which is different from "no results".
 
+## Concepts (`knowledge-extract.py`, Stop hook)
+
+Concepts are the topic areas a project's sessions work in. They are written automatically at the end of each turn, with no model call; nothing here records a decision.
+
+- **Project name:** the hub and concept notes use `.raven/manifest.json`'s project (else the git remote), like the card and `decision.py`; session notes are looked up under `obsidian-log`'s name (the git remote).
+- **Input:** only the `### Top files` list of the newest entry in `sessions/<date>-<project>.md` (the files the session wrote). The git status block, the commit line and skills are not read. The session note must be named exactly `<date>-<project>.md`.
+- **Paths** are made relative to the project root (`CLAUDE_PROJECT_DIR`, else the git top folder, else the current folder; case-insensitive for Windows paths). A path outside the project is dropped, so folders above it never become topics. Tool and memory files are skipped: `.raven/`, `.claude/`, `.git/`, `node_modules/`, build output, `CLAUDE.md`, `AGENTS.md`, lock files.
+- **Topic** (`scripts/memory/topics.py`): a keyword in the path, matched as a whole token (`login`/`oauth`/`jwt` → `auth`, `migrations`/`.sql` → `database`, `routes`/`controllers` → `api`, `pages`/`.tsx` → `ui`, `billing`/`stripe` → `payments`, `docker`/`terraform` → `deploy`, `.github/workflows` → `ci`, `queue`/`cron` → `pipelines`, `docs`/`README` → `docs`, test files → their subject or `tests`); otherwise the first folder that is not generic (`src`, `lib`, `app`, `utils`, ... are skipped), so `src/orders/totals.py` → `orders`. Files with neither get no topic.
+- **When:** a topic becomes a concept once 2 different files of it were written (`MIN_FILES`), counting this project's earlier session notes too. Until then it prints `needs 2`.
+- **The note:** `concepts/<project>-<topic>.md`, with `type: concept`, `project`, `topic`, `icon`, `first_seen`, `last_seen`, `files`, `source: knowledge-extract`, a `[[projects/<project>]]` link, and the newest 30 files with the date each was last written. The file list is rewritten; anything under `## Notes` is yours and kept. A note at that path that this script did not write is never touched.
+- **The hub:** each concept is listed once under `## Concepts` as `[[concepts/<project>-<topic>]]` (a `(none yet)` placeholder is replaced; a missing section goes before `## Recent sessions`). The hub is backed up into `projects/.history/` first and written through a temp file. If the backup fails, or the hub is not valid UTF-8, the hub is left as it is (the note is still written).
+- **Safety:** note text goes through the secret masker; if masking is unavailable, nothing is written. Running again on the same entry changes nothing. `--dry-run` prints what would change.
+- Older concept notes from the previous version (`concepts/raven-vault.md`, `knowledge-graph.md`, ...) are left alone; the new names cannot clash with them.
+
 ## Vault graph (dashboard only)
 
 The vault graph (`scripts/dashboard/graph.py`, shown on the dashboard) is built from the notes in `~/RavenVault` each time. Agents do not read it, and memory search does not use it. It reads the hubs and writes nothing to them.
 
-- **Decisions:** each project hub's `## Key decisions` lines become `decision` nodes (`decisions/<project>-D<n>`), linked to the project (`rel: decision`). A replaced decision gets a `replaced_by` edge pointing to the decision that replaced it (arrow runs old → new). Per project, the newest 10 live decisions are shown, plus any replaced decision a shown one points at (`MAX_LIVE_DECISIONS`). The dashboard's click panel says "D2 is live; replaces D1" or "D1 is replaced by D2".
+- **Decisions:** decision nodes come only from note files in `~/RavenVault/decisions/*.md` (same as main), linked by the wikilinks inside them. The graph does not parse hub lines itself; it shows them through the notes `decision.py` writes (see "The decision note").
 - **Broken links:** `python3 scripts/dashboard/graph.py --check-links` prints links whose target note does not exist (checked on disk, so old sessions outside the 30-day window are not reported). It writes nothing and always exits 0. The JSON export carries the same list as `dangling`.
 
 ## Not covered

@@ -5,12 +5,14 @@ from __future__ import annotations
 import datetime
 import importlib.util
 import json
+import locale
 import os
 import pathlib
 import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 from typing import Optional
 
@@ -362,15 +364,25 @@ def update_hub_recent_session(project: str, session_link: str, summary_line: str
     """Add a session link to the hub's Recent sessions list.
 
     Returns "written", "skipped-shrink", "skipped-no-backup",
-    "skipped-no-redactor" or "no-hub".
+    "skipped-no-redactor", "skipped-locked" or "no-hub".
     Before a rewrite that would lose content, the hub is copied to
     projects/.history/. A rewrite that shrinks the hub a lot is skipped unless
     RAVEN_HUB_ALLOW_SHRINK=1. The new line is secret-masked first.
+    Runs under hub_lock: other Stop hooks rewrite the same hub in parallel.
     """
     hub = ensure_project_hub(project)
     try:
-        old_text = hub.read_text()
-    except OSError:
+        with hub_lock(hub):
+            return _update_hub_recent_session(hub, project, session_link, summary_line)
+    except HubLocked:
+        _warn(f"hub {hub.name}: recent-sessions update skipped this turn (another writer held the lock)")
+        return "skipped-locked"
+
+
+def _update_hub_recent_session(hub: pathlib.Path, project: str, session_link: str, summary_line: str) -> str:
+    try:
+        old_text, encoding, newline = read_text_exact(hub)
+    except (OSError, UnicodeDecodeError):
         return "no-hub"
     text = old_text
     now = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -426,7 +438,10 @@ def update_hub_recent_session(project: str, session_link: str, summary_line: str
             "Set RAVEN_HUB_ALLOW_SHRINK=1 to write anyway."
         )
         return "skipped-shrink"
-    hub.write_text(text)
+    try:
+        write_text_exact(hub, text, encoding, newline)
+    except UnicodeEncodeError:  # e.g. a summary character the hub's 1252 cannot hold
+        write_text_exact(hub, text.encode(encoding, "replace").decode(encoding), encoding, newline)
     return "written"
 
 
@@ -454,7 +469,7 @@ Canonical vault: `~/RavenVault`. Written by obsidian-log / knowledge-extract / m
 |---|---|
 | `sessions/` | Short session summaries + wikilinks (not full git dumps) |
 | `projects/` | One hub note per repo |
-| `concepts/` | Durable product facts |
+| `concepts/` | Topic areas each project works in (`<project>-<topic>.md`, from the files sessions wrote) |
 | `decisions/` | ADRs |
 | `graph/` | `knowledge-graph.json` export for dashboard |
 | `index/` | This file |
@@ -524,6 +539,7 @@ CARD_DECISION_SHARE = 0.6      # of the room left after the fixed parts
 CARD_ITEM_MAX_CHARS = 240      # one pasted paragraph must not eat the budget
 CARD_MAX_ITEMS = 8             # per section, sanity ceiling
 CARD_MIN_LIST_ROOM = 240       # floor when the fixed parts alone reach the cap
+CARD_PROPOSALS_SHOWN = 3       # unconfirmed decisions on the card, newest first
 _MORE_RESERVE = len("- (+99 more not shown)\n")
 
 
@@ -638,6 +654,111 @@ def _block_card_on_secret(text: str, hub: pathlib.Path) -> None:
         raise CardWriteBlocked(f"secret pattern(s) in hub text: {found}")
 
 
+class HubLocked(Exception):
+    """Another writer held the hub lock for longer than the wait."""
+
+
+HUB_LOCK_WAIT_SEC = 5.0
+HUB_LOCK_STALE_SEC = 60.0
+
+
+def hub_lock_path(hub: pathlib.Path) -> pathlib.Path:
+    return hub.parent / ".locks" / f"{hub.name}.lock"
+
+
+class hub_lock:
+    """Exclusive lock around a hub's read-change-write.
+
+    The Stop hooks run in parallel and three of them rewrite the same hub
+    (obsidian-log, knowledge-extract, decision.py). Without a lock the last
+    writer silently drops the others' change. A lock file in projects/.locks/,
+    created with O_EXCL: works on Windows and POSIX without fcntl. Waits up to
+    `wait` seconds, then raises HubLocked (callers skip their write this turn).
+    A lock older than HUB_LOCK_STALE_SEC is from a crashed writer and is taken over.
+    Re-entrant within one process, so a helper may lock what its caller locked.
+    """
+
+    _held: dict[str, int] = {}
+
+    def __init__(self, hub: pathlib.Path, wait: float = HUB_LOCK_WAIT_SEC):
+        self.path = hub_lock_path(pathlib.Path(hub))
+        self.wait = wait
+        self.key = f"{threading.get_ident()}:{self.path}"  # re-entrant per thread, not per process
+
+    def __enter__(self):
+        if hub_lock._held.get(self.key):
+            hub_lock._held[self.key] += 1
+            return self
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        deadline = time.monotonic() + self.wait
+        while True:
+            try:
+                fd = os.open(str(self.path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+                os.write(fd, f"{os.getpid()}\n".encode())
+                os.close(fd)
+                hub_lock._held[self.key] = 1
+                return self
+            except FileExistsError:
+                try:
+                    if time.time() - self.path.stat().st_mtime > HUB_LOCK_STALE_SEC:
+                        self.path.unlink()
+                        continue
+                except OSError:
+                    continue  # released between our checks: try again
+                if time.monotonic() >= deadline:
+                    raise HubLocked(f"{self.path.name} is held by another writer")
+                time.sleep(0.02)
+
+    def __exit__(self, *exc):
+        hub_lock._held[self.key] -= 1
+        if hub_lock._held[self.key] == 0:
+            del hub_lock._held[self.key]
+            try:
+                self.path.unlink()
+            except OSError:
+                pass
+        return False
+
+
+def read_text_exact(path: pathlib.Path) -> tuple[str, str, str]:
+    """(text with \\n line ends, encoding, newline) for a vault note.
+
+    Notes are written by processes with different default encodings: UTF-8, or
+    Windows-1252 on Windows outside Python's UTF-8 mode (em dash 0x97, middle dot
+    0xB7), and some files mix both. UTF-8 first; else cp1252, which re-encodes
+    every byte it decodes to the same byte. Use write_text_exact with the returned
+    encoding and newline so the bytes you did not change stay the same.
+    Raises UnicodeDecodeError if neither fits (then do not rewrite the file).
+    """
+    raw = path.read_bytes()
+    if raw.isascii():
+        # No hint in the bytes: use the default the other vault writers use
+        # (obsidian-log, the hub template), so the file does not end up mixed.
+        text, enc = raw.decode("ascii"), (locale.getpreferredencoding(False) or "utf-8")
+    else:
+        try:
+            text, enc = raw.decode("utf-8"), "utf-8"
+        except UnicodeDecodeError:
+            text, enc = raw.decode("cp1252"), "cp1252"
+    newline = "\r\n" if "\r\n" in text else "\n"
+    return text.replace("\r\n", "\n"), enc, newline
+
+
+def write_text_exact(path: pathlib.Path, text: str, encoding: str, newline: str = "\n") -> None:
+    """Write through a per-process temp file in `encoding` with `newline` line ends.
+    UnicodeEncodeError (e.g. an emoji into a cp1252 hub) leaves the file unchanged."""
+    data = text.replace("\r\n", "\n").replace("\n", newline).encode(encoding)
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    try:
+        tmp.write_bytes(data)
+        os.replace(tmp, path)
+    finally:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+
+
 def _atomic_write_text(dest: pathlib.Path, body: str, attempts: int = 5) -> None:
     """Write dest through a temp file that only this process uses.
 
@@ -686,7 +807,9 @@ def write_memory_card(
     hub = PROJECTS / f"{name}.md"
     hub_text = ""
     try:
-        hub_text = hub.read_text(errors="replace")
+        hub_text = read_text_exact(hub)[0]  # a Windows-1252 hub keeps its '·' readable
+    except UnicodeDecodeError:
+        hub_text = hub.read_bytes().decode("cp1252", errors="replace")
     except OSError:
         pass
     # Read wide, filter, rank, then fit a character budget. Replaced decisions
@@ -707,12 +830,31 @@ def write_memory_card(
     # Never write a card that carries a secret into the repo folder. Scan the
     # FULL ranked text first: clipping could cut a secret in half and hide it.
     # Keep the old card as it is; the hook retries each turn until the hub is clean.
-    _block_card_on_secret("\n".join(questions + decisions), hub)
+    # Proposed decisions (decision_capture.py): open ones only, newest first, a few.
+    proposals = [
+        b for b in section_bullets(hub_text, "Proposed decisions", 50)
+        if re.match(r"P\d+ · ", b)
+    ][:CARD_PROPOSALS_SHOWN]
+    _block_card_on_secret("\n".join(questions + decisions + proposals), hub)
 
     now = datetime.datetime.now(datetime.timezone.utc)
     written = now.strftime("%Y-%m-%dT%H:%M:%SZ")
     status = "FRESH" if questions or decisions or hub_text else "NONE"
     dash = str(dashboard_path())
+
+    proposal_block = proposal_rule = ""
+    if proposals:
+        shown = "\n".join(f"- {_clip(p)}" for p in proposals)
+        proposal_block = (
+            "## Unconfirmed decisions (spotted in what the user wrote; not settled)\n"
+            f"{shown}\n\n"
+        )
+        proposal_rule = (
+            "- Unconfirmed decisions are not settled: do not act on them. Each is asked about once "
+            "(at the end of the turn it was spotted); if the user leaves it, do not ask again.\n"
+        )
+
+    decision_rule = _card_decision_rule(root)
 
     def build(q_lines: str, d_lines: str) -> str:
         return (
@@ -728,6 +870,7 @@ def write_memory_card(
             f"\n"
             f"## Open decisions\n{d_lines}\n"
             f"\n"
+            f"{proposal_block}"
             f"## Agent rules\n"
             f"- If schema is not {CARD_SCHEMA}: MEMORY: INVALID — do not invent.\n"
             f"- If written_at older than stale_after_hours: STALE — do not treat as current.\n"
@@ -736,10 +879,8 @@ def write_memory_card(
             f"python3 scripts/memory/memory-search.py \"<words>\" "
             f"(read-only; plugin-only project: use ${{CLAUDE_PLUGIN_ROOT}}/scripts/memory/memory-search.py; "
             f"see docs/MEMORY-VERBS.md).\n"
-            f"- Record a decision only if the user asks, or after you list it and they say yes; never silently: "
-            f"python3 scripts/memory/decision.py add \"<text>\" | supersede D<n> \"<text>\" "
-            f"(plugin-only project: use ${{CLAUDE_PLUGIN_ROOT}}/scripts/memory/decision.py; "
-            f"see docs/MEMORY-VERBS.md).\n"
+            f"{decision_rule}"
+            f"{proposal_rule}"
         )
 
     # Room for the two lists = cap minus everything else on the card.
@@ -756,6 +897,32 @@ def write_memory_card(
     dest.parent.mkdir(parents=True, exist_ok=True)
     _atomic_write_text(dest, body)
     return dest
+
+
+def _card_decision_rule(root: pathlib.Path) -> str:
+    """The card's decision rule. With .raven/decisions.json auto=off: record only on request.
+    Otherwise the agent proposes any decision it hears and asks in the same reply."""
+    tool = "python3 scripts/memory/decision.py"
+    where = ("(plugin-only project: use ${CLAUDE_PLUGIN_ROOT}/scripts/memory/decision.py; "
+             "see docs/MEMORY-VERBS.md)")
+    try:
+        auto = json.loads((root / ".raven" / "decisions.json").read_text(encoding="utf-8")).get("auto")
+    except (OSError, ValueError, AttributeError):
+        auto = None
+    if auto == "off":
+        return (f"- Record a decision only if the user asks, or after you list it and they say yes; "
+                f"never silently: {tool} add \"<text>\" | supersede D<n> \"<text>\" {where}.\n")
+    return (
+        f"- Decisions: when the user states or agrees to a decision in any wording (also picking an "
+        f"option you offered), run {tool} propose \"<the decision as one plain sentence>\" --asked and "
+        f"ask in the same reply: Record as decision / Change wording / Drop it. Then {tool} confirm "
+        f"P<n> [--text \"<words>\"] [--supersedes D<n>] or reject P<n>. If it conflicts with a live "
+        f"decision on the card, say which and offer instead: Record, replacing D<n> (confirm P<n> "
+        f"--supersedes D<n>). Counts: how the product or "
+        f"code should be, lasting rules. Not: one-off actions (commit, push, run tests) or questions. "
+        f"Never record a decision without the user's yes; add/supersede only when they ask directly "
+        f"{where}.\n"
+    )
 
 
 def maybe_rotate_sessions() -> None:

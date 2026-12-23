@@ -5,6 +5,7 @@ Rule-based: no model call, no network. Run it only when the user asks.
 
   decision.py add "chose X because Y" [--src COMMIT] [--project P] [--dry-run]
   decision.py supersede D1 "chose Z because W" [--src COMMIT] [--project P] [--dry-run]
+  decision.py export [--project P | --all-projects] [--dry-run]
 
 Each decision is one line under "## Key decisions" in
 ~/RavenVault/projects/<project>.md, newest first:
@@ -17,12 +18,21 @@ A replaced decision is struck through and kept, never deleted:
 
 The memory card hides struck lines. The card refreshes at the next Stop.
 
-Exit codes: 0 ok, 1 write failed (nothing changed), 2 bad input.
+The hub line is the record. After every add / supersede, each numbered line
+is also written as a note, ~/RavenVault/decisions/<project>-D<n>.md, which
+the vault graph shows as a decision node. `export` rewrites those notes from
+the hub (use it to backfill, or after editing hub lines by hand). Notes whose
+hub line is gone are reported and left alone, never deleted.
+
+Exit codes: 0 ok, 1 write failed (nothing changed), 2 bad input. If the hub
+line was written but a note was not, the exit code is 0 and stderr says to
+run `export`.
 """
 from __future__ import annotations
 
 import argparse
 import datetime
+import json
 import os
 import pathlib
 import re
@@ -41,6 +51,24 @@ _NEXT_HEADING_RE = re.compile(r"^##\s+", re.M)
 _RECENT_RE = re.compile(r"^## Recent sessions", re.M)
 _ID_RE = re.compile(r"^-\s+(~~)?D(\d+) · ")
 _SRC_RE = re.compile(r"^[0-9A-Za-z._/-]{1,64}$")
+# Lines in the format this script writes; hand-typed bullets do not match and get no note.
+_LIVE_LINE_RE = re.compile(r"^-\s+D(\d+) · (\d{4}-\d{2}-\d{2}) · (.+)$")
+_STRUCK_LINE_RE = re.compile(r"^-\s+~~D(\d+) · (\d{4}-\d{2}-\d{2}) · (.+)~~(?: · replaced by D(\d+))?\s*$")
+NOTE_SOURCE = "hub-key-decisions"  # front-matter marker: this note is generated from a hub line
+LABEL_CHARS = 60
+
+# Proposed decisions: spotted automatically (decision_capture.py), not settled until confirmed.
+#   - P3 · 2026-12-23 · <the decision> · via: agent|words [· session: <id>] [· asked: <date>]
+#   - ~~P2 · 2026-12-20 · <text> · session: <id>~~ · confirmed as D7 | rejected | expired
+_P_HEADING_RE = re.compile(r"^##[ \t]+Proposed decisions[ \t]*$", re.M | re.I)
+P_HEADING = "## Proposed decisions"
+_P_ID_RE = re.compile(r"^-\s+(~~)?P(\d+) · ")
+_P_OPEN_RE = re.compile(r"^-\s+P(\d+) · (\d{4}-\d{2}-\d{2}) · (.+)$")
+_P_CLOSED_RE = re.compile(
+    r"^-\s+~~P(\d+) · (\d{4}-\d{2}-\d{2}) · (.+)~~ · (confirmed as D(\d+)|rejected|expired)\s*$"
+)
+_SESSION_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+DEFAULT_EXPIRE_DAYS = 14
 
 
 class DecisionError(Exception):
@@ -65,54 +93,11 @@ def parse_id(raw: str) -> int:
     return int(m.group(1))
 
 
-_STRUCK_RE = re.compile(r"^~~(.*)~~(?: · replaced by D(\d+))?\s*$")
-
-
-def parse_decisions(hub_text: str) -> list[dict]:
-    """Read the lines under '## Key decisions'. Read-only; skips lines it cannot parse.
-
-    Each row: id, date, text, src, replaces, struck, replaced_by. Order follows the hub
-    (newest first).
-    """
-    m = _HEADING_RE.search(hub_text or "")
-    if m is None:
-        return []
-    nxt = _NEXT_HEADING_RE.search(hub_text, m.end())
-    body = hub_text[m.end(): nxt.start() if nxt else len(hub_text)]
-    rows: list[dict] = []
-    for raw in body.split("\n"):
-        line = raw.strip()
-        if not line.startswith("- "):
-            continue
-        rest = line[2:].strip()
-        struck, replaced_by = False, None
-        sm = _STRUCK_RE.match(rest)
-        if sm:
-            struck, rest = True, sm.group(1)
-            replaced_by = int(sm.group(2)) if sm.group(2) else None
-        parts = [p.strip() for p in rest.split(" · ")]
-        idm = re.fullmatch(r"D(\d+)", parts[0]) if parts else None
-        if not idm or len(parts) < 3:
-            continue
-        src, replaces, text_parts = None, None, []
-        for p in parts[2:]:
-            rm = re.fullmatch(r"replaces D(\d+)", p)
-            if p.startswith("src: "):
-                src = p[5:].strip()
-            elif rm:
-                replaces = int(rm.group(1))
-            else:
-                text_parts.append(p)
-        rows.append({
-            "id": int(idm.group(1)),
-            "date": parts[1],
-            "text": " · ".join(text_parts),
-            "src": src,
-            "replaces": replaces,
-            "struck": struck,
-            "replaced_by": replaced_by,
-        })
-    return rows
+def parse_pid(raw: str) -> int:
+    m = re.fullmatch(r"[Pp](\d+)", (raw or "").strip())
+    if not m:
+        raise DecisionError(f"'{raw}' is not a proposal id (expected P1, P2, ...)")
+    return int(m.group(1))
 
 
 def apply_decision(
@@ -122,6 +107,7 @@ def apply_decision(
     date: str,
     src: Optional[str] = None,
     supersedes: Optional[int] = None,
+    from_proposal: Optional[int] = None,
 ) -> tuple[str, str, Optional[str]]:
     """Pure edit. Returns (new_hub_text, new_line, struck_line_or_None)."""
     text = clean_text(text)
@@ -132,7 +118,7 @@ def apply_decision(
     if m is None:
         if supersedes is not None:
             raise DecisionError(f"D{supersedes} not found: the hub has no 'Key decisions' section")
-        new_line = _format_line(1, date, text, src, None)
+        new_line = _format_line(1, date, text, src, None, from_proposal)
         rm = _RECENT_RE.search(hub_text)
         if rm:  # never after Recent sessions: that section is rewritten every Stop
             head, tail = hub_text[: rm.start()], hub_text[rm.start():]
@@ -170,32 +156,485 @@ def apply_decision(
         else:
             raise DecisionError(f"D{supersedes} not found in 'Key decisions'")
 
-    new_line = _format_line(new_id, date, text, src, supersedes)
+    new_line = _format_line(new_id, date, text, src, supersedes, from_proposal)
     body = "\n" + "\n".join([new_line] + kept) + "\n" + ("\n" if has_next else "")
     return hub_text[:body_start] + body + hub_text[body_end:], new_line, struck
 
 
-def _format_line(n: int, date: str, text: str, src: Optional[str], replaces: Optional[int]) -> str:
+def _format_line(
+    n: int, date: str, text: str, src: Optional[str], replaces: Optional[int],
+    from_proposal: Optional[int] = None,
+) -> str:
     line = f"- D{n} · {date} · {text}"
     if src:
         line += f" · src: {src}"
     if replaces is not None:
         line += f" · replaces D{replaces}"
+    if from_proposal is not None:
+        line += f" · from P{from_proposal}"
     return line
 
 
-def _write_atomic(hub: pathlib.Path, text: str) -> None:
-    """Encode and write to a temp file first, so a failure never truncates the hub."""
-    tmp = hub.with_name(hub.name + ".tmp")
-    try:
-        tmp.write_text(text)  # same default encoding the other hub writers use
-        os.replace(tmp, hub)
-    except BaseException:
+# --- proposed decisions (pure edits) -----------------------------------------------------
+
+
+def _edit_proposals(hub_text: str, fn) -> str:
+    """Hub text with the lines of '## Proposed decisions' replaced by fn(lines).
+
+    A missing section is created right after 'Key decisions' (else before
+    'Recent sessions', which is rewritten every Stop, else at the end).
+    """
+    m = _P_HEADING_RE.search(hub_text)
+    if m is None:
+        lines = fn([])
+        block = P_HEADING + "\n" + "\n".join(lines) + "\n\n"
+        km = _HEADING_RE.search(hub_text)
+        anchor = _NEXT_HEADING_RE.search(hub_text, km.end()) if km else _RECENT_RE.search(hub_text)
+        if anchor is None:
+            return hub_text.rstrip() + "\n\n" + block.rstrip() + "\n"
+        return hub_text[: anchor.start()] + block + hub_text[anchor.start():]
+    start = m.end()
+    nxt = _NEXT_HEADING_RE.search(hub_text, start)
+    end = nxt.start() if nxt else len(hub_text)
+    kept = [
+        ln for ln in hub_text[start:end].split("\n")
+        if not (ln.strip().startswith("- ") and vc._is_placeholder(ln.strip()[2:]))
+    ]
+    while kept and not kept[0].strip():
+        kept.pop(0)
+    while kept and not kept[-1].strip():
+        kept.pop()
+    new = fn(kept)
+    body = "\n" + "\n".join(new) + "\n" + ("\n" if nxt else "")
+    return hub_text[:start] + body + hub_text[end:]
+
+
+def hub_proposals(hub_text: str) -> list[dict]:
+    """Lines under '## Proposed decisions'. Read-only.
+    Each row: id, date, text, session, via, asked, state (proposed|confirmed|rejected|expired),
+    confirmed_as."""
+    m = _P_HEADING_RE.search(hub_text or "")
+    if m is None:
+        return []
+    nxt = _NEXT_HEADING_RE.search(hub_text, m.end())
+    rows = []
+    for raw in hub_text[m.end(): nxt.start() if nxt else len(hub_text)].split("\n"):
+        line = raw.strip()
+        closed = _P_CLOSED_RE.match(line)
+        hit = closed or _P_OPEN_RE.match(line)
+        if hit is None:
+            continue
+        session, via, asked, parts = None, None, None, []
+        for part in hit.group(3).split(" · "):
+            if part.startswith("session: "):
+                session = part[9:].strip()
+            elif part.startswith("via: "):
+                via = part[5:].strip()
+            elif part.startswith("asked: "):
+                asked = part[7:].strip()
+            else:
+                parts.append(part.strip())
+        state = "proposed"
+        if closed:
+            state = "confirmed" if closed.group(4).startswith("confirmed") else closed.group(4)
+        rows.append({
+            "id": int(hit.group(1)),
+            "date": hit.group(2),
+            "text": " · ".join(parts),
+            "session": session,
+            "via": via,
+            "asked": asked,
+            "state": state,
+            "confirmed_as": int(closed.group(5)) if closed and closed.group(5) else None,
+        })
+    return rows
+
+
+VIA = ("agent", "words")  # agent: the agent proposed it (any wording); words: the phrase rules
+
+
+def apply_proposal(
+    hub_text: str, text: str, *, date: str, session: Optional[str] = None,
+    via: str = "words", asked: Optional[str] = None,
+) -> tuple[str, str]:
+    """Pure edit: add an open P line on top of '## Proposed decisions'. Returns (new_text, line)."""
+    text = clean_text(text)
+    if session is not None and not _SESSION_RE.match(session):
+        session = None
+    via = via if via in VIA else "words"
+    added = {}
+
+    def fn(kept):
+        ids = [int(im.group(2)) for ln in kept if (im := _P_ID_RE.match(ln.strip()))]
+        line = f"- P{max(ids, default=0) + 1} · {date} · {text} · via: {via}"
+        if session:
+            line += f" · session: {session}"
+        if asked:
+            line += f" · asked: {asked}"
+        added["line"] = line
+        return [line] + kept
+
+    new = _edit_proposals(hub_text, fn)
+    return new, added["line"]
+
+
+def close_proposal(hub_text: str, pid: int, outcome: str, *, reopen_expired: bool = False) -> tuple[str, str]:
+    """Pure edit: strike open P<pid> with ' · <outcome>'. Returns (new_text, struck_line).
+    With reopen_expired, an expired P<pid> gets the new outcome in place of 'expired'."""
+    if _P_HEADING_RE.search(hub_text) is None:
+        raise DecisionError(f"P{pid} not found: the hub has no 'Proposed decisions' section")
+    done = {}
+
+    def fn(kept):
+        for i, ln in enumerate(kept):
+            im = _P_ID_RE.match(ln.strip())
+            if not im or int(im.group(2)) != pid:
+                continue
+            if im.group(1):
+                body = ln.strip()
+                if reopen_expired and body.endswith(" · expired"):
+                    kept[i] = done["line"] = body[: -len("expired")] + outcome
+                    return kept
+                raise DecisionError(f"P{pid} is already closed")
+            kept[i] = done["line"] = f"- ~~{ln.strip()[2:]}~~ · {outcome}"
+            return kept
+        raise DecisionError(f"P{pid} not found in 'Proposed decisions'")
+
+    new = _edit_proposals(hub_text, fn)
+    return new, done["line"]
+
+
+def confirm_proposal(
+    hub_text: str, pid: int, *, date: str, text: Optional[str] = None,
+    src: Optional[str] = None, supersedes: Optional[int] = None,
+) -> tuple[str, str, Optional[str], str]:
+    """Pure edit: P<pid> becomes a D decision in one change.
+    Returns (new_text, decision_line, struck_decision_or_None, struck_proposal)."""
+    row = next((r for r in hub_proposals(hub_text) if r["id"] == pid), None)
+    if row is None:
+        raise DecisionError(f"P{pid} not found in 'Proposed decisions'")
+    if row["state"] not in ("proposed", "expired"):  # an expired one can still be confirmed
+        raise DecisionError(f"P{pid} is already {row['state']}")
+    new, d_line, struck = apply_decision(
+        hub_text, text or row["text"], date=date, src=src, supersedes=supersedes, from_proposal=pid
+    )
+    did = int(re.match(r"-\s+D(\d+)", d_line).group(1))
+    new, p_line = close_proposal(new, pid, f"confirmed as D{did}", reopen_expired=True)
+    return new, d_line, struck, p_line
+
+
+def expire_proposals(hub_text: str, *, today: str, days: int = DEFAULT_EXPIRE_DAYS) -> tuple[str, list[int]]:
+    """Pure edit: open proposals older than `days` are struck as expired. Never deleted."""
+    cutoff = (datetime.date.fromisoformat(today) - datetime.timedelta(days=days)).isoformat()
+    old = [r["id"] for r in hub_proposals(hub_text) if r["state"] == "proposed" and r["date"] < cutoff]
+    for pid in old:
+        hub_text, _ = close_proposal(hub_text, pid, "expired")
+    return hub_text, old
+
+
+def norm(text: str) -> str:
+    """For duplicate checks: lower case, letters and digits only."""
+    return " ".join(re.sub(r"[^a-z0-9]+", " ", (text or "").lower()).split())
+
+
+def known_texts(hub_text: str) -> set[str]:
+    """Normalised text of every decision and proposal in the hub, live or closed."""
+    return {norm(r["text"]) for r in hub_decisions(hub_text) + hub_proposals(hub_text)}
+
+
+def find_known(hub_text: str, text: str) -> Optional[str]:
+    """'D2', 'P3 (rejected)' ... when the hub already holds this text; else None."""
+    key = norm(text)
+    for r in hub_decisions(hub_text):
+        if norm(r["text"]) == key:
+            return f"D{r['id']}" + (" (replaced)" if r["struck"] else "")
+    for r in hub_proposals(hub_text):
+        if norm(r["text"]) == key:
+            return f"P{r['id']}" + ("" if r["state"] == "proposed" else f" ({r['state']})")
+    return None
+
+
+def unasked(hub_text: str) -> list[dict]:
+    """Open proposals nobody has asked the user about yet."""
+    return [r for r in hub_proposals(hub_text) if r["state"] == "proposed" and not r["asked"]]
+
+
+def mark_asked(hub_text: str, ids: list[int], *, date: str) -> str:
+    """Pure edit: add ' · asked: <date>' to the open P lines in ids that lack it."""
+    want = set(ids)
+
+    def fn(kept):
+        out = []
+        for ln in kept:
+            m = _P_OPEN_RE.match(ln.strip())
+            if m and int(m.group(1)) in want and " · asked: " not in ln:
+                ln = ln.rstrip() + f" · asked: {date}"
+            out.append(ln)
+        return out
+
+    return _edit_proposals(hub_text, fn) if want and _P_HEADING_RE.search(hub_text) else hub_text
+
+
+# --- decision notes in ~/RavenVault/decisions/ -------------------------------------------
+
+
+def hub_decisions(hub_text: str) -> list[dict]:
+    """Numbered lines under '## Key decisions', in hub order. Read-only.
+
+    Each row: id, date, text, src, replaces, struck, replaced_by. Hand-typed
+    bullets that are not in the D<n> · <date> · <text> format are skipped.
+    """
+    m = _HEADING_RE.search(hub_text or "")
+    if m is None:
+        return []
+    nxt = _NEXT_HEADING_RE.search(hub_text, m.end())
+    rows: list[dict] = []
+    for raw in hub_text[m.end(): nxt.start() if nxt else len(hub_text)].split("\n"):
+        line = raw.strip()
+        struck_m = _STRUCK_LINE_RE.match(line)
+        live_m = None if struck_m else _LIVE_LINE_RE.match(line)
+        hit = struck_m or live_m
+        if hit is None:
+            continue
+        src, replaces, from_p, text_parts = None, None, None, []
+        for part in hit.group(3).split(" · "):
+            rep = re.fullmatch(r"replaces D(\d+)", part.strip())
+            frm = re.fullmatch(r"from P(\d+)", part.strip())
+            if part.startswith("src: "):
+                src = part[5:].strip()
+            elif rep:
+                replaces = int(rep.group(1))
+            elif frm:
+                from_p = int(frm.group(1))
+            else:
+                text_parts.append(part.strip())
+        rows.append({
+            "id": int(hit.group(1)),
+            "date": hit.group(2),
+            "text": " · ".join(text_parts),
+            "src": src,
+            "replaces": replaces,
+            "struck": struck_m is not None,
+            "replaced_by": int(struck_m.group(4)) if struck_m and struck_m.group(4) else None,
+            "from_proposal": from_p,
+        })
+    return rows
+
+
+def note_path(project: str, n: int, kind: str = "D") -> pathlib.Path:
+    return vc.DECISIONS / f"{project}-{kind}{n}.md"
+
+
+def render_note(project: str, row: dict) -> str:
+    """The note for one hub line. Same input, same bytes, so export can skip unchanged notes."""
+    n, text = row["id"], row["text"]
+    label = text if len(text) <= LABEL_CHARS else text[:LABEL_CHARS].rstrip() + "…"
+    q = lambda s: json.dumps(s, ensure_ascii=False)  # noqa: E731 — quoted so ': ' in text stays valid YAML
+    meta = [
+        "type: decision",
+        f"name: {q(f'D{n} · {label}')}",
+        f"title: {q(text)}",
+        f"project: {project}",
+        f"id: D{n}",
+        f"date: {row['date']}",
+        f"status: {'replaced' if row['struck'] else 'live'}",
+    ]
+    if row["src"]:
+        meta.append(f"src: {row['src']}")
+    if row["replaces"] is not None:
+        meta.append(f"replaces: D{row['replaces']}")
+    if row["replaced_by"] is not None:
+        meta.append(f"replaced_by: D{row['replaced_by']}")
+    if row.get("from_proposal") is not None:
+        meta.append(f"confirmed_from: P{row['from_proposal']}")
+    meta += [f"source: {NOTE_SOURCE}", "tags: [decision, raven]"]
+    body = [f"# D{n} · {text}", "", f"[[projects/{project}]]"]
+    if row["replaces"] is not None:
+        body.append(f"Replaces [[decisions/{project}-D{row['replaces']}]]")
+    if row["replaced_by"] is not None:
+        body.append(f"Replaced by D{row['replaced_by']}")
+    if row.get("from_proposal") is not None:
+        body.append(f"Confirmed from proposal P{row['from_proposal']}")
+    body += [
+        "",
+        f"Generated by decision.py from the 'Key decisions' line in projects/{project}.md.",
+        "Edit the hub line, not this note: `decision.py export` rewrites it.",
+    ]
+    return "---\n" + "\n".join(meta) + "\n---\n" + "\n".join(body) + "\n"
+
+
+def render_proposal_note(project: str, row: dict) -> str:
+    """The note for one '## Proposed decisions' line. Graph and Obsidian see it; it is not settled."""
+    n, text, state = row["id"], row["text"], row["state"]
+    label = text if len(text) <= LABEL_CHARS else text[:LABEL_CHARS].rstrip() + "…"
+    q = lambda s: json.dumps(s, ensure_ascii=False)  # noqa: E731
+    meta = [
+        "type: decision",
+        f"name: {q(f'P{n} ({state}) · {label}')}",
+        f"title: {q(text)}",
+        f"project: {project}",
+        f"id: P{n}",
+        f"date: {row['date']}",
+        f"status: {state}",
+    ]
+    if row["confirmed_as"] is not None:
+        meta.append(f"confirmed_as: D{row['confirmed_as']}")
+    if row.get("via"):
+        meta.append(f"via: {row['via']}")
+    if row["session"]:
+        meta.append(f"session: {row['session']}")
+    if row.get("asked"):
+        meta.append(f"asked: {row['asked']}")
+    meta += [f"source: {NOTE_SOURCE}", "tags: [decision, proposal, raven]"]
+    body = [f"# P{n} ({state}) · {text}", "", f"[[projects/{project}]]"]
+    if row["confirmed_as"] is not None:
+        body.append(f"Confirmed as [[decisions/{project}-D{row['confirmed_as']}]]")
+    body += [
+        "",
+        ("Proposed by the agent from what the user said." if row.get("via") == "agent"
+         else "Spotted automatically in what the user wrote.")
+        + " Not a decision until the user confirms it:",
+        f"`decision.py confirm P{n}` or `decision.py reject P{n}`.",
+        f"Generated by decision.py from the 'Proposed decisions' line in projects/{project}.md.",
+    ]
+    return "---\n" + "\n".join(meta) + "\n---\n" + "\n".join(body) + "\n"
+
+
+def sync_notes(project: str, hub_text: str, *, dry_run: bool = False) -> dict:
+    """Write one note per numbered hub line; skip notes that are already identical.
+
+    Returns {"written": [paths], "unchanged": int, "orphans": [paths]}. Orphans are
+    notes for this project whose hub line is gone: reported, never deleted.
+    Raises OSError / UnicodeError on a failed write (notes written before it stay)
+    and DecisionError when secret masking is unavailable (then nothing is written).
+    """
+    rows = hub_decisions(hub_text)
+    proposals = hub_proposals(hub_text)
+    planned: list[tuple[pathlib.Path, str]] = []
+    for kind, items, render in (("D", rows, render_note), ("P", proposals, render_proposal_note)):
+        for row in items:
+            safe = vc.redact_for_write(row["text"], f"decision note {kind}{row['id']}")
+            if safe is None:
+                raise DecisionError("secret redaction unavailable; no decision notes written")
+            planned.append((note_path(project, row["id"], kind), render(project, {**row, "text": safe})))
+
+    result = {"written": [], "unchanged": 0, "orphans": []}
+    for path, content in planned:
         try:
-            tmp.unlink()
-        except OSError:
-            pass
-        raise
+            # Notes are UTF-8 (what Obsidian reads); one in another encoding is rewritten.
+            # Line ends are compared loosely: text mode writes \r\n on Windows.
+            if path.read_bytes().decode("utf-8").replace("\r\n", "\n") == content:
+                result["unchanged"] += 1
+                continue
+        except (OSError, UnicodeDecodeError):
+            pass  # missing, unreadable or not UTF-8: (re)write it
+        if not dry_run:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            vc._atomic_write_text(path, content)  # UTF-8, temp file + rename
+        result["written"].append(path)
+
+    ids = {("D", row["id"]) for row in rows} | {("P", row["id"]) for row in proposals}
+    own = re.compile(rf"{re.escape(project)}-([DP])(\d+)")  # 'app' must not claim 'app-branch-D1'
+    if vc.DECISIONS.is_dir():
+        for p in sorted(vc.DECISIONS.glob(f"{project}-*.md")):
+            m = own.fullmatch(p.stem)
+            if m and (m.group(1), int(m.group(2))) not in ids:
+                result["orphans"].append(p)
+    return result
+
+
+def _report_sync(result: dict, out, *, dry_run: bool, indent: str = "  ") -> None:
+    verb = "would write" if dry_run else "wrote"
+    print(f"{indent}decision notes: {verb} {len(result['written'])}, unchanged {result['unchanged']}", file=out)
+    for p in result["written"]:
+        print(f"{indent}  {p}", file=out)
+    if result["orphans"]:
+        print(
+            f"{indent}{len(result['orphans'])} note(s) have no line in the hub (left as is):",
+            file=out,
+        )
+        for p in result["orphans"]:
+            print(f"{indent}  {p}", file=out)
+
+
+def _read_hub(hub: pathlib.Path) -> str:
+    """Hub text for export (read only). UTF-8, else Windows-1252, never the locale
+    encoding: in UTF-8 mode that would turn every '·' of a 1252 hub into '?'."""
+    try:
+        return vc.read_text_exact(hub)[0]
+    except UnicodeDecodeError:
+        return hub.read_bytes().decode("cp1252", errors="replace").replace("\r\n", "\n")
+
+
+def _export(args, root: pathlib.Path, out, err) -> int:
+    if args.all_projects:
+        if args.project:
+            print("decision: use --project or --all-projects, not both", file=err)
+            return 2
+        hubs = sorted(p for p in vc.PROJECTS.glob("*.md") if p.is_file()) if vc.PROJECTS.is_dir() else []
+    else:
+        project = args.project or vc.manifest_project_name(root)
+        hub = vc.PROJECTS / f"{project}.md"
+        if not hub.is_file():
+            print(f"decision: no hub at {hub}; nothing exported", file=err)
+            return 2
+        hubs = [hub]
+    failed = False
+    for hub in hubs:
+        try:
+            hub_text = _read_hub(hub)
+        except OSError as exc:
+            print(f"decision: {hub.stem}: cannot read the hub ({exc})", file=err)
+            failed = True
+            continue
+        try:
+            result = sync_notes(hub.stem, hub_text, dry_run=args.dry_run)
+        except DecisionError as exc:
+            print(f"decision: {exc}", file=err)
+            return 1
+        except (OSError, UnicodeError) as exc:
+            print(f"decision: {hub.stem}: note write failed ({exc})", file=err)
+            failed = True
+            continue
+        if result["written"] or result["unchanged"] or result["orphans"]:
+            print(f"{hub.stem}:", file=out)
+            _report_sync(result, out, dry_run=args.dry_run)
+    return 1 if failed else 0
+
+
+def commit_hub(
+    project: str, hub: pathlib.Path, new_text: str, encoding: str, newline: str,
+    lines: list[str], *, out, err, verb: str = "decision recorded in",
+) -> int:
+    """Back up the hub, write new_text in its own encoding and line ends, then the notes.
+    0 when the hub was written (a note failure only warns), 1 when nothing was written."""
+    snap = vc.snapshot_hub(hub, project)
+    if snap is None:
+        print(
+            f"decision: could not back up the hub into {vc.hub_history_dir()}; nothing written",
+            file=err,
+        )
+        return 1
+    try:
+        vc.write_text_exact(hub, new_text, encoding, newline)
+    except (OSError, UnicodeError) as exc:
+        print(f"decision: write failed ({exc}); hub unchanged. Backup: {snap}", file=err)
+        return 1
+    print(f"{verb} {hub}:", file=out)
+    for line in lines:
+        print(f"  {line}", file=out)
+    print(f"  backup: {snap}", file=out)
+    # The hub is written; the notes follow it. A note failure does not undo the hub.
+    try:
+        _report_sync(sync_notes(project, new_text), out, dry_run=False)
+    except (DecisionError, OSError, UnicodeError) as exc:
+        print(
+            f"decision: hub updated, but decision notes were not ({exc}). "
+            f"Run: decision.py export --project {project}",
+            file=err,
+        )
+    print("  The memory card refreshes at the next Stop.", file=out)
+    return 0
 
 
 def run(
@@ -210,72 +649,136 @@ def run(
     err = err or sys.stderr
     ap = argparse.ArgumentParser(prog="decision.py", description=__doc__.split("\n")[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
+
+    def common(p, dry_help="show the change, write nothing"):
+        p.add_argument("--project", help="hub name (default: from .raven/manifest.json or git)")
+        p.add_argument("--dry-run", action="store_true", help=dry_help)
+
     for name in ("add", "supersede"):
         p = sub.add_parser(name)
         if name == "supersede":
             p.add_argument("old_id", help="id to replace, e.g. D1")
         p.add_argument("text", help="the decision, one line, max 300 characters")
         p.add_argument("--src", help="commit or ref this decision came from (optional)")
-        p.add_argument("--project", help="hub name (default: from .raven/manifest.json or git)")
-        p.add_argument("--dry-run", action="store_true", help="show the line, write nothing")
+        common(p, "show the line, write nothing")
+    p = sub.add_parser("propose", help="add an unconfirmed decision for the user to confirm or reject")
+    p.add_argument("text", help="the decision as one plain sentence")
+    p.add_argument("--via", choices=VIA, default="agent",
+                   help="agent: you heard it in any wording (default); words: the phrase rules")
+    p.add_argument("--asked", action="store_true",
+                   help="you are asking the user in this reply, so the end-of-turn step does not ask again")
+    p.add_argument("--session", help="session id it was seen in (optional)")
+    common(p)
+    p = sub.add_parser("confirm", help="turn proposal P<n> into a decision")
+    p.add_argument("pid", help="proposal id, e.g. P1")
+    p.add_argument("--text", help="record it in these words instead")
+    p.add_argument("--supersedes", help="decision this one replaces, e.g. D3")
+    p.add_argument("--src", help="commit or ref (optional)")
+    common(p)
+    p = sub.add_parser("reject", help="close proposal P<n>; it is kept, struck through, never proposed again")
+    p.add_argument("pid")
+    common(p)
+    p = sub.add_parser("expire", help="close open proposals older than --days")
+    p.add_argument("--days", type=int, default=DEFAULT_EXPIRE_DAYS)
+    common(p)
+    p = sub.add_parser("export", help="write decisions/<project>-D<n>.md / -P<n>.md notes from the hub lines")
+    p.add_argument("--project", help="hub name (default: from .raven/manifest.json or git)")
+    p.add_argument("--all-projects", action="store_true", help="every hub in projects/")
+    p.add_argument("--dry-run", action="store_true", help="list the notes that would change, write nothing")
     args = ap.parse_args(argv)
 
     root = pathlib.Path(root or os.environ.get("CLAUDE_PROJECT_DIR") or ".").resolve()
+    if args.cmd == "export":
+        return _export(args, root, out, err)
     project = args.project or vc.manifest_project_name(root)
     date = today or datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d")
     hub = vc.PROJECTS / f"{project}.md"
 
-    # Mask secrets before the text goes anywhere (stderr line if anything was masked).
-    safe_text = vc.redact_for_write(args.text, "decision text")
-    if safe_text is None:
-        print("decision: secret redaction unavailable; nothing written", file=err)
-        return 1
-    args.text = safe_text
+    # Mask secrets before any text goes anywhere (stderr line if anything was masked).
+    for field in ("text",):
+        raw = getattr(args, field, None)
+        if raw:
+            safe_text = vc.redact_for_write(raw, "decision text")
+            if safe_text is None:
+                print("decision: secret redaction unavailable; nothing written", file=err)
+                return 1
+            setattr(args, field, safe_text)
 
+    if args.dry_run:
+        return _apply(args, project, hub, date, out, err)
     try:
-        supersedes = parse_id(args.old_id) if args.cmd == "supersede" else None
-        if hub.exists() or not args.dry_run:
+        with vc.hub_lock(hub):  # other Stop hooks rewrite this hub in parallel
+            return _apply(args, project, hub, date, out, err)
+    except vc.HubLocked as exc:
+        print(f"decision: {exc}; nothing written, try again", file=err)
+        return 1
+
+
+def _apply(args, project: str, hub: pathlib.Path, date: str, out, err) -> int:
+    """Read the hub, make the one edit the command asks for, write it (or show it)."""
+    try:
+        encoding, newline = "utf-8", "\n"
+        if hub.exists() or (not args.dry_run and args.cmd in ("add", "supersede", "propose")):
             hub = vc.ensure_project_hub(project)
-            hub_text = hub.read_text()
-        else:
+            # Kept as found: a Windows-1252 hub stays Windows-1252, CRLF stays CRLF.
+            hub_text, encoding, newline = vc.read_text_exact(hub)
+        elif args.cmd in ("add", "supersede", "propose"):
             hub_text = ""
-        new_text, new_line, struck = apply_decision(
-            hub_text, args.text, date=date, src=args.src, supersedes=supersedes
-        )
+        else:
+            raise DecisionError(f"no hub at {hub}")
+        lines: list[str] = []
+        if args.cmd in ("add", "supersede"):
+            supersedes = parse_id(args.old_id) if args.cmd == "supersede" else None
+            new_text, new_line, struck = apply_decision(
+                hub_text, args.text, date=date, src=args.src, supersedes=supersedes
+            )
+            lines = [new_line] + ([struck] if struck else [])
+        elif args.cmd == "propose":
+            known = find_known(hub_text, args.text)
+            if known:  # one proposal per decision; a rejected one is never proposed again
+                state = "already decided as" if known.startswith("D") else "already proposed as"
+                print(f"decision: {state} {known}; nothing written", file=out)
+                return 0
+            new_text, new_line = apply_proposal(
+                hub_text, args.text, date=date, session=args.session,
+                via=args.via, asked=date if args.asked else None,
+            )
+            lines = [new_line]
+        elif args.cmd == "confirm":
+            supersedes = parse_id(args.supersedes) if args.supersedes else None
+            new_text, d_line, struck, p_line = confirm_proposal(
+                hub_text, parse_pid(args.pid), date=date, text=args.text, src=args.src, supersedes=supersedes
+            )
+            lines = [d_line] + ([struck] if struck else []) + [p_line]
+        elif args.cmd == "reject":
+            new_text, p_line = close_proposal(hub_text, parse_pid(args.pid), "rejected")
+            lines = [p_line]
+        else:  # expire
+            new_text, ids = expire_proposals(hub_text, today=date, days=args.days)
+            if not ids:
+                print(f"decision: no open proposals older than {args.days} days", file=out)
+                return 0
+            lines = [f"P{i} expired" for i in ids]
     except DecisionError as exc:
         print(f"decision: {exc}", file=err)
         return 2
-    except OSError as exc:
+    except (OSError, UnicodeDecodeError) as exc:
         print(f"decision: cannot read the hub ({exc}); nothing written", file=err)
         return 1
 
     if args.dry_run:
         print(f"decision (dry run, nothing written) for {hub}:", file=out)
-        print(f"  {new_line}", file=out)
-        if struck:
-            print(f"  {struck}", file=out)
+        for line in lines:
+            print(f"  {line}", file=out)
+        try:
+            _report_sync(sync_notes(project, new_text, dry_run=True), out, dry_run=True)
+        except DecisionError as exc:
+            print(f"  decision notes: {exc}", file=out)
         return 0
 
-    snap = vc.snapshot_hub(hub, project)
-    if snap is None:
-        print(
-            f"decision: could not back up the hub into {vc.hub_history_dir()}; nothing written",
-            file=err,
-        )
-        return 1
-    try:
-        _write_atomic(hub, new_text)
-    except (OSError, UnicodeError) as exc:
-        print(f"decision: write failed ({exc}); hub unchanged. Backup: {snap}", file=err)
-        return 1
-
-    print(f"decision recorded in {hub}:", file=out)
-    print(f"  {new_line}", file=out)
-    if struck:
-        print(f"  {struck}", file=out)
-    print(f"  backup: {snap}", file=out)
-    print("  The memory card refreshes at the next Stop.", file=out)
-    return 0
+    verb = {"propose": "proposal recorded in", "reject": "proposal rejected in",
+            "expire": "proposals expired in"}.get(args.cmd, "decision recorded in")
+    return commit_hub(project, hub, new_text, encoding, newline, lines, out=out, err=err, verb=verb)
 
 
 def main(argv: Optional[list[str]] = None) -> int:

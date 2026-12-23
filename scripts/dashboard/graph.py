@@ -41,19 +41,16 @@ from vault_common import (  # noqa: E402
     parse_frontmatter,
 )
 
-try:
-    from decision import parse_decisions  # noqa: E402
-except ImportError:  # decision.py not present in this checkout: graph builds without decisions
-    parse_decisions = None  # type: ignore
+HIDDEN_PROPOSALS = {"confirmed", "rejected", "expired"}  # proposal notes not drawn
 
+# Decision nodes come only from note files in decisions/, as on main. The
+# "## Key decisions" lines in project hubs feed the memory card, not the graph.
 TYPE_DIRS = {
     "project": PROJECTS,
     "concept": CONCEPTS,
     "decision": DECISIONS,
     "session": SESSIONS,
 }
-
-MAX_LIVE_DECISIONS = 10  # per project; replaced ones are shown only when a shown decision points at them
 
 
 def _node_id(rel: str) -> str:
@@ -67,6 +64,17 @@ def _node_id(rel: str) -> str:
         rel = rel[:-3]
     # normalize wikilink targets
     return rel.split("|")[0].strip()
+
+
+def _read_note(path: pathlib.Path) -> str:
+    """Vault notes are UTF-8 (decision and concept notes) or the Windows default
+    encoding (hubs and session notes written with it). UTF-8 first, so a label like
+    'D2 · …' is not shown as 'D2 Â· …'; else cp1252."""
+    raw = path.read_bytes()
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return raw.decode("cp1252", errors="replace")
 
 
 def _session_too_old(path: pathlib.Path, days: int | None) -> bool:
@@ -208,53 +216,6 @@ def _link_target_exists(target: str) -> bool:
         return True  # cannot tell: do not report
 
 
-def _decision_nodes(project: str, hub_rel: str, hub_text: str) -> tuple[list[dict], list[dict]]:
-    """Decision nodes and edges for one project hub. Returns ([], []) when there is nothing to show."""
-    if parse_decisions is None:
-        return [], []
-    try:
-        rows = parse_decisions(hub_text)
-    except Exception:
-        return [], []
-    if not rows:
-        return [], []
-    by_id = {r["id"]: r for r in rows}
-    live = sorted((r for r in rows if not r["struck"]), key=lambda r: -r["id"])[:MAX_LIVE_DECISIONS]
-    shown = {r["id"]: r for r in live}
-    for r in live:  # a shown decision keeps the one it replaced, so the chain stays readable
-        old = by_id.get(r["replaces"]) if r["replaces"] is not None else None
-        if old is not None:
-            shown.setdefault(old["id"], old)
-    hub_id = f"projects/{project}"
-    nodes: list[dict] = []
-    edges: list[dict] = []
-    for did in sorted(shown, reverse=True):
-        r = shown[did]
-        nid = f"decisions/{project}-D{did}"
-        status = "replaced" if r["struck"] else "live"
-        text = r["text"]
-        nodes.append({
-            "id": nid,
-            "label": f"D{did}: {text[:60]}" + ("…" if len(text) > 60 else ""),
-            "type": "decision",
-            "path": hub_rel,
-            "tags": ["decision", status],
-            "icon": None,
-            "decision_id": f"D{did}",
-            "status": status,
-            "date": r["date"],
-            "text": text,
-            "replaces": f"D{r['replaces']}" if r["replaces"] is not None else None,
-            "replaced_by": f"D{r['replaced_by']}" if r["replaced_by"] is not None else None,
-        })
-        edges.append({"source": hub_id, "target": nid, "rel": "decision"})
-        old_id = r["replaces"]
-        if old_id is not None and old_id in shown:
-            # arrow runs old -> new: "D33 is replaced by D35"
-            edges.append({"source": f"decisions/{project}-D{old_id}", "target": nid, "rel": "replaced_by"})
-    return nodes, edges
-
-
 def build_graph(project_filter: str | None = None, session_days: int | None = 30) -> dict:
     ensure_dirs()
     nodes: dict[str, dict] = {}
@@ -311,10 +272,12 @@ def build_graph(project_filter: str | None = None, session_days: int | None = 30
             if ntype == "session" and _session_too_old(path, session_days):
                 continue
             try:
-                text = path.read_text(errors="replace")
+                text = _read_note(path)
             except OSError:
                 continue
             meta, body = parse_frontmatter(text)
+            if meta.get("source") == "hub-key-decisions" and meta.get("status") in HIDDEN_PROPOSALS:
+                continue  # closed proposal: a confirmed one is already its D decision node
             rel_id = f"{folder.name}/{path.stem}"
             proj = meta.get("project") or ""
             if project_filter:
@@ -339,12 +302,6 @@ def build_graph(project_filter: str | None = None, session_days: int | None = 30
                 tags=tags or [ntype_final],
                 icon=meta.get("icon"),
             )
-            if ntype == "project":
-                hub_rel = str(path.relative_to(VAULT)) if str(path).startswith(str(VAULT)) else str(path)
-                d_nodes, d_edges = _decision_nodes(path.stem, hub_rel, text)
-                for dn in d_nodes:
-                    nodes.setdefault(dn["id"], dn)
-                edges.extend(d_edges)
             for link in extract_wikilinks(text):
                 target = _node_id(link)
                 if not target:

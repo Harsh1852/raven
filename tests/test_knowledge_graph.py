@@ -99,7 +99,7 @@ HUB_WITH_DECISIONS = (
 
 
 class TestDecisionGraph(unittest.TestCase):
-    """Decision nodes, replaces edges and the broken-link report. All on a throwaway vault."""
+    """Where decision nodes come from, edge merging and the broken-link report. All on a throwaway vault."""
 
     def _build(self, vault: Path, **kwargs):
         folders = {
@@ -148,36 +148,67 @@ class TestDecisionGraph(unittest.TestCase):
         )
         return vault
 
-    def test_replaces_edge_and_status(self):
+    def test_hub_decision_lines_make_no_nodes(self):
+        # As on main: "## Key decisions" lines feed the memory card, not the graph.
         with tempfile.TemporaryDirectory() as td:
             g = self._build(self._vault(td, HUB_WITH_DECISIONS))
-        nodes = {n["id"]: n for n in g["nodes"]}
-        self.assertEqual(nodes["decisions/wardrobe-D2"]["status"], "live")
-        self.assertEqual(nodes["decisions/wardrobe-D2"]["replaces"], "D1")
-        self.assertEqual(nodes["decisions/wardrobe-D1"]["status"], "replaced")
-        self.assertEqual(nodes["decisions/wardrobe-D1"]["replaced_by"], "D2")
-        self.assertIn(("decisions/wardrobe-D1", "decisions/wardrobe-D2", "replaced_by"), self._keys(g))
-        for did in ("D1", "D2"):
-            self.assertIn(("projects/wardrobe", f"decisions/wardrobe-{did}", "decision"), self._keys(g))
-
-    def test_hub_without_decisions_is_unchanged(self):
-        hub = "---\ntype: project\nname: wardrobe\n---\n# w\n\n## Key decisions\n- (none yet)\n"
-        with tempfile.TemporaryDirectory() as td:
-            g = self._build(self._vault(td, hub))
         self.assertFalse([n for n in g["nodes"] if n["type"] == "decision"])
         self.assertEqual({e["rel"] for e in g["edges"]}, {"wikilink"})
         for key in ("generated_at", "project_filter", "session_days", "nodes", "edges"):
             self.assertIn(key, g)
 
-    def test_only_newest_live_decisions_are_shown(self):
-        lines = "\n".join(f"- D{n} · 2026-12-01 · decision number {n}" for n in range(12, 0, -1))
-        hub = f"---\ntype: project\nname: wardrobe\n---\n# w\n\n## Key decisions\n{lines}\n"
+    def test_decision_notes_in_decisions_folder_become_nodes(self):
+        hub = "---\ntype: project\nname: wardrobe\n---\n# w\n"
         with tempfile.TemporaryDirectory() as td:
-            g = self._build(self._vault(td, hub))
-        ids = {n["id"] for n in g["nodes"] if n["type"] == "decision"}
-        self.assertEqual(len(ids), knowledge_graph.MAX_LIVE_DECISIONS)
-        self.assertIn("decisions/wardrobe-D12", ids)
-        self.assertNotIn("decisions/wardrobe-D1", ids)
+            vault = self._vault(td, hub)
+            (vault / "decisions" / "wardrobe-2026-12-12-session.md").write_text(
+                "---\ntype: decision\ntitle: use postgres\nproject: wardrobe\n---\n"
+                "# use postgres\n[[projects/wardrobe]]\n",
+                encoding="utf-8",
+            )
+            g = self._build(vault)
+        nodes = {n["id"]: n for n in g["nodes"]}
+        node = nodes["decisions/wardrobe-2026-12-12-session"]
+        self.assertEqual(node["type"], "decision")
+        self.assertEqual(node["label"], "use postgres")
+        self.assertIn(
+            ("decisions/wardrobe-2026-12-12-session", "projects/wardrobe", "wikilink"), self._keys(g)
+        )
+
+    def test_notes_written_by_decision_py_become_nodes_with_a_replaces_edge(self):
+        import decision as dec  # noqa: E402
+
+        with tempfile.TemporaryDirectory() as td:
+            vault = self._vault(td, HUB_WITH_DECISIONS)
+            with mock.patch.object(dec.vc, "DECISIONS", vault / "decisions"):
+                dec.sync_notes("wardrobe", HUB_WITH_DECISIONS)
+            g = self._build(vault)
+        nodes = {n["id"]: n for n in g["nodes"]}
+        self.assertEqual(nodes["decisions/wardrobe-D2"]["type"], "decision")
+        self.assertTrue(nodes["decisions/wardrobe-D2"]["label"].startswith("D2 · now use postgres"))
+        self.assertIn(("decisions/wardrobe-D2", "decisions/wardrobe-D1", "wikilink"), self._keys(g))
+        self.assertIn(("decisions/wardrobe-D1", "projects/wardrobe", "wikilink"), self._keys(g))
+        self.assertEqual(g["dangling"], [])
+
+    def test_concept_notes_from_knowledge_extract_link_to_their_project(self):
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location(
+            "knowledge_extract", ROOT / "scripts" / "memory" / "knowledge-extract.py"
+        )
+        kx = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(kx)
+        hub = "---\ntype: project\nname: wardrobe\n---\n# w\n"
+        with tempfile.TemporaryDirectory() as td:
+            vault = self._vault(td, hub)
+            (vault / "concepts" / "wardrobe-auth.md").write_text(
+                kx.render_concept("wardrobe", "auth", {"src/auth/a.py": "2026-12-22"}, "2026-12-22", ""),
+                encoding="utf-8",
+            )
+            g = self._build(vault)
+        node = {n["id"]: n for n in g["nodes"]}["concepts/wardrobe-auth"]
+        self.assertEqual((node["type"], node["label"], node["icon"]), ("concept", "auth (wardrobe)", "login"))
+        self.assertIn(("concepts/wardrobe-auth", "projects/wardrobe", "wikilink"), self._keys(g))
 
     def test_old_session_link_is_not_broken_but_missing_note_is(self):
         hub = (
@@ -240,16 +271,6 @@ class TestDecisionGraph(unittest.TestCase):
         self.assertEqual(nodes["projects/wardrobe"]["icon"], "project")
         self.assertEqual(nodes["concepts/login-flow"]["icon"], "login")
 
-    def test_briefing_says_what_replaced_what(self):
-        with tempfile.TemporaryDirectory() as td:
-            g = self._build(self._vault(td, HUB_WITH_DECISIONS))
-        briefings = dashboard.build_node_briefings(
-            g, {"by_project": {}}, {"project": "wardrobe", "vault_path": str(Path(td))}
-        )
-        text = json.dumps(briefings["decisions/wardrobe-D2"])
-        self.assertIn("D2 is live; replaces D1", text)
-        self.assertIn("D1 is replaced by D2", json.dumps(briefings["decisions/wardrobe-D1"]))
-
 
 class TestIcons(unittest.TestCase):
     def test_svg_folder_is_found(self):
@@ -265,27 +286,6 @@ class TestIcons(unittest.TestCase):
         self.assertEqual(icons.resolve_icon_key(ntype="concept", label="workspace"), "concept")
         self.assertEqual(icons.resolve_icon_key(ntype="session", node_id="sessions/2026-12-22-raven-vault"), "session")
         self.assertEqual(icons.resolve_icon_key(ntype="concept", label="x", explicit="money"), "money")
-
-
-class TestParseDecisions(unittest.TestCase):
-    def test_parse_lines(self):
-        from decision import parse_decisions  # noqa: E402
-
-        rows = parse_decisions(HUB_WITH_DECISIONS)
-        self.assertEqual([r["id"] for r in rows], [2, 1])
-        self.assertEqual(rows[0]["src"], "abc123")
-        self.assertEqual(rows[0]["replaces"], 1)
-        self.assertFalse(rows[0]["struck"])
-        self.assertTrue(rows[1]["struck"])
-        self.assertEqual(rows[1]["replaced_by"], 2)
-        self.assertEqual(rows[1]["text"], "chose sqlite because it is simple")
-
-    def test_unparseable_and_placeholder_lines_are_skipped(self):
-        hub = "## Key decisions\n- (none yet)\n- not a decision\n- D7 · 2026-01-01\n"
-        from decision import parse_decisions  # noqa: E402
-
-        self.assertEqual(parse_decisions(hub), [])
-        self.assertEqual(parse_decisions("# no section here\n"), [])
 
 
 class TestHtmlMarker(unittest.TestCase):

@@ -20,6 +20,7 @@
     "scripts/memory/obsidian-log.py",
     "scripts/guards/secret_patterns.py",
     "scripts/memory/decision.py",
+    "scripts/memory/decision_capture.py",
     "scripts/memory/memory-search.py"
   ]
 }

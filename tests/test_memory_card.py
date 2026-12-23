@@ -85,9 +85,10 @@ class TestMemoryCard(unittest.TestCase):
     def test_agent_rules_keep_vault_rule_and_name_decision_script(self):
         text = self._card_for("## Key decisions\n- x\n")
         self.assertIn("Do not read ~/RavenVault or knowledge-graph.json unless asked.", text)
-        self.assertIn("Record a decision only if the user asks, or after you list it and they say yes", text)
-        self.assertIn("never silently", text)
-        self.assertIn("scripts/memory/decision.py add", text)
+        # Default: the agent proposes any decision it hears and asks the user in the same reply.
+        self.assertIn("scripts/memory/decision.py propose", text)
+        self.assertIn("Record as decision / Change wording / Drop it", text)
+        self.assertIn("Never record a decision without the user's yes", text)
         self.assertIn("docs/MEMORY-VERBS.md", text)
         self.assertIn("To search past notes when asked:", text)
         self.assertIn('scripts/memory/memory-search.py "<words>"', text)

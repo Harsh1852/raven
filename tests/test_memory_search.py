@@ -191,6 +191,41 @@ class TestRanking(SearchBase):
         self.assertIn("alpha beta both", first)
 
 
+class TestGeneratedDecisionNotes(SearchBase):
+    def test_note_copied_from_a_hub_line_is_not_a_second_hit(self):
+        self.seed()
+        self.write(self.decisions / f"{PROJECT}-D3.md",
+                   f"---\ntype: decision\nproject: {PROJECT}\nid: D3\nsource: hub-key-decisions\n---\n"
+                   "# D3 · chose sqlite for the cache because it is simple\n")
+        rc, out, _ = self.run_search("sqlite")
+        self.assertEqual(rc, 0)
+        self.assertIn("projects/srch.md:", out)
+        self.assertNotIn(f"decisions/{PROJECT}-D3.md", out)
+
+    def test_hand_written_decision_note_is_still_searched(self):
+        self.seed()
+        self.write(self.decisions / "adr-7.md",
+                   f"---\ntype: decision\nproject: {PROJECT}\n---\n# ADR 7\nwe keep sqlite backups for 30 days\n")
+        _, out, _ = self.run_search("backups")
+        self.assertIn("decisions/adr-7.md:", out)
+
+
+class TestWindows1252Hub(SearchBase):
+    def test_decision_lines_in_a_1252_hub_are_recognised(self):
+        # a hub written with the Windows default encoding: '·' is 0xB7, '—' is 0x97
+        self.projects.joinpath(f"{PROJECT}.md").write_bytes(
+            b"# srch\r\n\r\n## Key decisions\r\n- D2 \xb7 2026-12-14 \xb7 use postgres for orders \xb7 replaces D1\r\n"
+            b"- ~~D1 \xb7 2026-12-10 \xb7 use sqlite for orders~~ \xb7 replaced by D2\r\n\r\n"
+            b"## Recent sessions\r\n- [[sessions/a]] \x97 10:00\r\n"
+        )
+        rc, out, _ = self.run_search("orders")
+        self.assertEqual(rc, 0)
+        lines = [ln for ln in out.splitlines() if ln.startswith("[")]
+        self.assertTrue(lines[0].startswith("[1] decision "), out)
+        self.assertIn("D2 · 2026-12-14 · use postgres", lines[0])
+        self.assertTrue(lines[1].startswith("[2] decision (replaced) "), out)
+
+
 class TestLimitAndClip(SearchBase):
     def test_limit_and_exact_more_count(self):
         self.write(self.projects / f"{PROJECT}.md", "# srch\n")

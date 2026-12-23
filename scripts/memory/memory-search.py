@@ -24,7 +24,6 @@ Exit codes: 0 results printed, 1 searched, nothing matched, 2 bad input,
 from __future__ import annotations
 
 import argparse
-import locale
 import os
 import pathlib
 import re
@@ -47,11 +46,20 @@ _SESSION_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})-(.+)\.md$")
 _HEAD_RE = re.compile(r"^##\s+(.*?)\s*$")
 _LIVE_DEC_RE = re.compile(r"^-\s+D\d+ · (\d{4}-\d{2}-\d{2})")
 _STRUCK_DEC_RE = re.compile(r"^-\s+~~D\d+ · (\d{4}-\d{2}-\d{2})")
+# Proposed decisions (decision_capture.py): open ones rank after decisions; closed ones last.
+_OPEN_P_RE = re.compile(r"^-\s+P\d+ · (\d{4}-\d{2}-\d{2})")
+_CLOSED_P_RE = re.compile(r"^-\s+~~P\d+ · (\d{4}-\d{2}-\d{2})")
 _LINK_RE = re.compile(r"\[\[(concepts|decisions)/([^\]|#]+)")
 _DATE_RE = re.compile(r"(\d{4})-(\d{2})-(\d{2})")
 
+# Front-matter `source:` of notes decision.py generates from hub lines (decision.NOTE_SOURCE).
+_GENERATED_NOTE = "hub-key-decisions"
+
 # Lower number = shown first.
-_RANK = {"decision": 0, "hub": 1, "decision-note": 2, "concept": 3, "session": 4, "replaced": 5}
+_RANK = {"decision": 0, "proposed": 1, "hub": 2, "decision-note": 3, "concept": 4, "session": 5,
+         "replaced": 6, "closed-proposal": 7}
+_LABELS = {"replaced": "decision (replaced)", "proposed": "decision (proposed)",
+           "closed-proposal": "proposal (closed)"}
 
 
 class Hit(NamedTuple):
@@ -80,10 +88,13 @@ def _date_int(s: str) -> int:
 
 
 def _decode(raw: bytes) -> str:
+    # UTF-8, else Windows-1252 (what hubs get from the Windows default encoding).
+    # Not the locale encoding: in Python's UTF-8 mode it is UTF-8 again, so every
+    # '·' in a 1252 hub became '?' and decision lines were no longer recognised.
     try:
         return raw.decode("utf-8")
     except UnicodeDecodeError:
-        return raw.decode(locale.getpreferredencoding(False) or "utf-8", errors="replace")
+        return raw.decode("cp1252", errors="replace")
 
 
 def _front_matter(lines: list[str]) -> tuple[dict[str, str], int]:
@@ -185,6 +196,9 @@ def _scan(
         if not all_projects and meta.get("project", "") != project:
             return []
         kind = kind[:-1]
+    if kind == "decision-note" and meta.get("source") == _GENERATED_NOTE:
+        # decision.py copies each hub line into a note; the hub line is searched already.
+        return []
     stats["searched"] += 1
 
     file_date = src.date or _date_int(meta.get("updated", ""))
@@ -212,12 +226,18 @@ def _scan(
                 k, d = "decision", _date_int(live.group(1))
             elif struck:
                 k, d = "replaced", _date_int(struck.group(1))
+        elif kind == "hub" and section == "proposed decisions":
+            open_p, closed_p = _OPEN_P_RE.match(stripped), _CLOSED_P_RE.match(stripped)
+            if open_p:
+                k, d = "proposed", _date_int(open_p.group(1))
+            elif closed_p:
+                k, d = "closed-proposal", _date_int(closed_p.group(1))
         hits.append(Hit(k, src.rel, i + 1, stripped, found, d))
     return hits
 
 
 def _sort_key(h: Hit):
-    return (h.kind == "replaced", -h.terms, _RANK.get(h.kind, 9), -h.date, h.rel, h.line_no)
+    return (h.kind in ("replaced", "closed-proposal"), -h.terms, _RANK.get(h.kind, 9), -h.date, h.rel, h.line_no)
 
 
 def search(
@@ -319,7 +339,7 @@ def run(argv: list[str], *, root: Optional[pathlib.Path] = None, out=None, err=N
             return 1
         lines = []
         for i, h in enumerate(hits, 1):
-            label = "decision (replaced)" if h.kind == "replaced" else h.kind
+            label = _LABELS.get(h.kind, h.kind)
             lines.append(f"[{i}] {label} {h.rel}:{h.line_no}  {_clip(_mask(h.text))}")
     except Unavailable as exc:
         print(f"memory-search: UNAVAILABLE — {exc}", file=err)

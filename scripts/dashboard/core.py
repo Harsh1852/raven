@@ -1974,21 +1974,8 @@ def build_node_briefings(graph: dict, metrics: dict, metadata: dict) -> dict:
         oq = "; ".join(sections.get("open_questions") or [])[:180]
         st = "; ".join(sections.get("current_state") or [])[:180]
         note_line = (plain[:200] + "…") if plain and len(plain) > 200 else (plain or "no note body yet")
-        decision_line = ""
-        if n.get("decision_id"):
-            # Decision nodes come from one line in the project hub, so show that line, not the whole hub.
-            note_line = n.get("text") or note_line
-            if n.get("status") == "replaced":
-                decision_line = f"• {n['decision_id']} is replaced" + (
-                    f" by {n['replaced_by']}\n" if n.get("replaced_by") else "\n"
-                )
-            else:
-                decision_line = f"• {n['decision_id']} is live" + (
-                    f"; replaces {n['replaces']}\n" if n.get("replaces") else "\n"
-                )
         guru = (
             f"• What: '{label}' — {ntype} note in vault memory (not a live monitor)\n"
-            f"{decision_line}"
             f"• Repo: {proj or 'unscoped'}\n"
             f"{('• Open questions: ' + oq + chr(10)) if oq else ''}"
             f"{('• Current state: ' + st + chr(10)) if st else ''}"
@@ -2568,8 +2555,8 @@ def render_knowledge_graph_section(
         iconUri: n.icon_data_uri || ''
       }}));
       const idset = new Set(nodesArr.map(n => n.id));
-      // Hover text for an edge: "<from> replaces <to>", with a count when the link repeats.
-      const REL_WORDS = {{ replaced_by: 'is replaced by', decision: 'has decision', wikilink: 'links to', related: 'is related to' }};
+      // Hover text for an edge: "<from> links to <to>", with a count when the link repeats.
+      const REL_WORDS = {{ wikilink: 'links to', related: 'is related to' }};
       const shortId = id => String(id).split('/').pop();
       const edgesArr = (GRAPH.edges || []).filter(e => idset.has(e.source) && idset.has(e.target)).map((e,i) => ({{
         id: i, from: e.source, to: e.target, arrows: 'to', color: {{ color:'#475569' }},
@@ -5213,7 +5200,9 @@ def main():
 </body></html>
 """
         kg_path = VAULT / "knowledge-graph.html"
-        kg_path.write_text(kg_html)
+        # The page says charset=UTF-8; the Windows default (cp1252) cannot even hold its emoji,
+        # and the failed write left an empty file outside Python's UTF-8 mode.
+        kg_path.write_text(kg_html, encoding="utf-8")
         print(f"🕸 Graph HTML: {kg_path}", file=sys.stderr)
         if args.open:
             try:

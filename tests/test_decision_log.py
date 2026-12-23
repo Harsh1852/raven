@@ -31,8 +31,10 @@ class DecisionBase(unittest.TestCase):
         self.projects = Path(self._td.name) / "projects"
         self.projects.mkdir()
         self.hub = self.projects / f"{PROJECT}.md"
+        self.notes = Path(self._td.name) / "decisions"
         for p in (
             mock.patch.object(vc, "PROJECTS", self.projects),
+            mock.patch.object(vc, "DECISIONS", self.notes),
             mock.patch.object(vc, "ensure_dirs"),  # never touch the real ~/RavenVault
         ):
             p.start()
@@ -189,6 +191,156 @@ class TestAddSupersede(DecisionBase):
         self.assertIn("- hand typed decision", text)
         self.assertIn("## Concepts\n- c1", text)
         self.assertEqual(self.decisions()[0], f"D1 · {TODAY} · new one")
+
+
+class TestHubEncoding(DecisionBase):
+    """Hubs written with the Windows default encoding (1252, CRLF) are kept that way."""
+
+    RAW = (b"# p \x97 notes\r\n\r\n## Key decisions\r\n- (none yet)\r\n\r\n"
+           b"## Recent sessions\r\n- [[sessions/a]] \x97 10:00\r\n")
+
+    def test_add_keeps_1252_and_crlf_and_every_other_byte(self):
+        self.hub.write_bytes(self.RAW)
+        rc, _, err = self.d("add", "use postgres")
+        self.assertEqual(rc, 0, err)
+        expected = self.RAW.replace(b"- (none yet)", b"- D1 \xb7 " + TODAY.encode() + b" \xb7 use postgres")
+        self.assertEqual(self.hub.read_bytes(), expected)
+
+    def test_text_the_1252_hub_cannot_hold_leaves_it_unchanged(self):
+        self.hub.write_bytes(self.RAW)
+        rc, _, err = self.d("add", "ship it \u2705")
+        self.assertEqual(rc, 1)
+        self.assertIn("hub unchanged", err)
+        self.assertEqual(self.hub.read_bytes(), self.RAW)
+
+    def test_utf8_hub_stays_utf8(self):
+        self.hub.write_bytes("# p · dot\n\n## Key decisions\n- (none yet)\n".encode("utf-8"))
+        self.d("add", "café")
+        self.assertIn(f"- D1 · {TODAY} · café".encode("utf-8"), self.hub.read_bytes())
+
+
+class TestDecisionNotes(DecisionBase):
+    """Every numbered hub line also lands as decisions/<project>-D<n>.md."""
+
+    def note(self, n, project=PROJECT):
+        return self.notes / f"{project}-D{n}.md"
+
+    def meta(self, n, project=PROJECT):
+        return vc.parse_frontmatter(self.note(n, project).read_text(encoding="utf-8"))[0]
+
+    def test_add_writes_a_live_note_linked_to_the_hub(self):
+        self.seed_template_hub()
+        rc, out, err = self.d("add", "chose X because Y", "--src", "abc123")
+        self.assertEqual(rc, 0, err)
+        meta = self.meta(1)
+        self.assertEqual(meta["type"], "decision")
+        self.assertEqual(meta["id"], "D1")
+        self.assertEqual(meta["status"], "live")
+        self.assertEqual(meta["project"], PROJECT)
+        self.assertEqual(meta["src"], "abc123")
+        self.assertEqual(meta["title"], "chose X because Y")
+        self.assertEqual(meta["source"], dec.NOTE_SOURCE)
+        self.assertIn(f"[[projects/{PROJECT}]]", self.note(1).read_text(encoding="utf-8"))
+        self.assertIn("decision notes: wrote 1", out)
+
+    def test_supersede_links_new_to_old_and_marks_old_replaced(self):
+        self.seed_template_hub()
+        self.d("add", "chose redis")
+        rc, _, err = self.d("supersede", "D1", "chose sqlite")
+        self.assertEqual(rc, 0, err)
+        new, old = self.meta(2), self.meta(1)
+        self.assertEqual((new["status"], new["replaces"]), ("live", "D1"))
+        self.assertEqual((old["status"], old["replaced_by"]), ("replaced", "D2"))
+        self.assertIn(f"Replaces [[decisions/{PROJECT}-D1]]", self.note(2).read_text(encoding="utf-8"))
+        # only the newer note links, so the graph draws one edge per replacement
+        self.assertNotIn("[[decisions/", self.note(1).read_text(encoding="utf-8"))
+
+    def test_dry_run_writes_no_notes(self):
+        self.seed_template_hub()
+        rc, out, _ = self.d("add", "A", "--dry-run")
+        self.assertEqual(rc, 0)
+        self.assertIn("decision notes: would write 1", out)
+        self.assertFalse(self.notes.exists())
+
+    def test_text_with_colons_and_quotes_round_trips(self):
+        self.seed_template_hub()
+        self.d("add", "cron runs at 02:00 UTC: nightly job")
+        text = self.note(1).read_text(encoding="utf-8")
+        # quoted, so the ': ' inside stays valid YAML for Obsidian
+        self.assertIn('title: "cron runs at 02:00 UTC: nightly job"', text)
+        meta = self.meta(1)
+        self.assertEqual(meta["title"], "cron runs at 02:00 UTC: nightly job")
+        self.assertEqual(meta["name"], "D1 · cron runs at 02:00 UTC: nightly job")
+
+    def test_note_failure_keeps_hub_and_says_to_export(self):
+        self.seed_template_hub()
+        with mock.patch.object(dec, "sync_notes", side_effect=OSError("disk full")):
+            rc, _, err = self.d("add", "A")
+        self.assertEqual(rc, 0)
+        self.assertEqual(self.decisions()[0], f"D1 · {TODAY} · A")
+        self.assertIn("hub updated, but decision notes were not", err)
+        self.assertIn(f"decision.py export --project {PROJECT}", err)
+
+    def test_export_backfills_and_is_idempotent(self):
+        self.hub.write_text(
+            "# p\n\n## Key decisions\n"
+            f"- D2 · {TODAY} · B · replaces D1\n"
+            f"- ~~D1 · {TODAY} · A~~ · replaced by D2\n"
+            "- hand typed decision\n\n## Concepts\n"
+        )
+        rc, out, _ = self.d("export")
+        self.assertEqual(rc, 0)
+        self.assertIn("wrote 2, unchanged 0", out)
+        self.assertEqual(sorted(p.name for p in self.notes.iterdir()), [f"{PROJECT}-D1.md", f"{PROJECT}-D2.md"])
+        rc, out, _ = self.d("export")
+        self.assertIn("wrote 0, unchanged 2", out)
+
+    def test_export_reports_orphans_and_never_deletes_them(self):
+        self.hub.write_text(f"# p\n\n## Key decisions\n- D1 · {TODAY} · A\n")
+        self.notes.mkdir()
+        (self.notes / f"{PROJECT}-D9.md").write_text("old")
+        (self.notes / f"{PROJECT}-extra-D5.md").write_text("another project's note")
+        _, out, _ = self.d("export")
+        self.assertIn("1 note(s) have no line in the hub", out)
+        self.assertIn(f"{PROJECT}-D9.md", out)
+        self.assertNotIn(f"{PROJECT}-extra-D5.md", out)
+        self.assertTrue((self.notes / f"{PROJECT}-D9.md").exists())
+
+    def test_export_all_projects_and_missing_hub(self):
+        (self.projects / "a.md").write_text(f"# a\n\n## Key decisions\n- D1 · {TODAY} · A\n")
+        (self.projects / "b.md").write_text("# b\n")
+        out, err = io.StringIO(), io.StringIO()
+        rc = dec.run(["export", "--all-projects"], root=self.root, out=out, err=err)
+        self.assertEqual(rc, 0, err.getvalue())
+        self.assertTrue((self.notes / "a-D1.md").exists())
+        rc = dec.run(["export", "--project", "nope"], root=self.root, out=out, err=err)
+        self.assertEqual(rc, 2)
+
+    def test_export_reads_a_hub_with_windows_1252_bytes(self):
+        self.hub.write_bytes(
+            b"# p \x97 old dash\n\n## Key decisions\n- D1 \xc2\xb7 " + TODAY.encode() + b" \xc2\xb7 A\n"
+        )
+        rc, out, err = self.d("export")
+        self.assertEqual(rc, 0, err)
+        self.assertNotIn("cannot read", err)
+
+    def test_notes_are_utf8_even_from_a_windows_1252_hub_and_rerun_is_unchanged(self):
+        self.hub.write_bytes(b"# p\r\n\r\n## Key decisions\r\n- D1 \xb7 " + TODAY.encode() + b" \xb7 caf\xe9 menu\r\n")
+        rc, out, err = self.d("export")
+        self.assertEqual(rc, 0, err)
+        raw = self.note(1).read_bytes()
+        self.assertIn("name: \"D1 · café menu\"".encode("utf-8"), raw)
+        _, out, _ = self.d("export")
+        self.assertIn("wrote 0, unchanged 1", out)
+
+    def test_note_text_is_secret_masked(self):
+        self.hub.write_text(
+            f"# p\n\n## Key decisions\n- D1 · {TODAY} · key is AKIAABCDEFGHIJKLMNOP for the bucket\n"
+        )
+        self.d("export")
+        text = self.note(1).read_text(encoding="utf-8")
+        self.assertNotIn("AKIAABCDEFGHIJKLMNOP", text)
+        self.assertIn("[REDACTED", text)
 
 
 class TestCardIntegration(DecisionBase):
