@@ -49,6 +49,8 @@ __pycache__/
 .raven/.push-approved
 .raven/.push-notice-shown
 .raven/educate.json
+.raven/skillscan.json
+.raven/skillscan.json.tmp
 .raven/.dashboard-opened
 .raven/dashboard-link.md
 .raven/cost-log.jsonl

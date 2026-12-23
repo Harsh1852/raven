@@ -268,6 +268,61 @@ def approved_in_terminal(ref, name):
     except EOFError:
         return False
 
+def load_skill_scan():
+    """skill-scan.py from this script's folder, or None. With git symlinks off the
+    link is a one-line text file holding the target's path; that is followed."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    path = os.path.join(here, "skill-scan.py")
+    try:
+        with open(path, encoding="utf-8") as f:
+            head = f.read(300).strip()
+        if head.endswith(".py") and "\n" not in head and not head.startswith("#"):
+            path = os.path.normpath(os.path.join(here, head))
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("raven_skill_scan", path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+    except Exception:
+        return None
+
+def confirm_in_terminal(question, command):
+    """True only when a person types yes in a real terminal; piped input is never read."""
+    if not stdin_is_terminal():
+        print(f"\n{Y}Not changed: answer in your own terminal.{N}")
+        print(f"From the project folder, run:\n  {command}\n")
+        sys.exit(2)
+    print(f"\n{Y}{question} (yes/no):{N} ", end="", flush=True)
+    try:
+        return input().strip().lower() == "yes"
+    except EOFError:
+        return False
+
+def set_scanner_llm(value, provider, model):
+    """--scanner-llm on|off: changes .raven/skillscan.json after a yes typed in a terminal."""
+    ss = load_skill_scan()
+    if ss is None:
+        print(f"{R}❌ skill-scan.py was not found next to this script.{N}"); sys.exit(1)
+    change = {"llm": value}
+    if value == "on":
+        change.update(provider=(provider or "").lower(), model=model)
+    refusal = ss.local_change_refusal(ss.team_settings(load_manifest()), change)
+    if refusal:
+        print(f"{R}❌ Not changed: {refusal}.{N}"); sys.exit(1)
+    print(f"\n{W}Personal setting ({ss.LOCAL_FILE}):{N} LLM pass {value}")
+    print(f"  {ss.destination(value == 'on', change.get('provider'), change.get('model'))}")
+    script = sys.argv[0].replace("\\", "/")
+    extra = f" --provider {change['provider']} --model {model}" if value == "on" else ""
+    if not confirm_in_terminal("Save this setting?", f"python3 {script} --scanner-llm {value}{extra}"):
+        print(f"{Y}Cancelled.{N}"); return
+    local = ss.load_local()
+    if value == "off":
+        local.pop("provider", None); local.pop("model", None)
+    local.update(change)
+    local["set_by"] = "terminal"
+    ss.save_local(local)
+    print(f"{G}✅ Saved {ss.LOCAL_FILE}.{N}")
+
 def installed_from(m, name):
     """The ID a skill was installed from, as manifest skill_search.installed records it; None if not recorded."""
     sk = m.get("skill_search")
@@ -338,7 +393,15 @@ def main():
     p.add_argument("--query")
     p.add_argument("--install")
     p.add_argument("--list", action="store_true")
+    p.add_argument("--scanner-llm", choices=("on", "off"),
+                   help="personal SkillSpector LLM setting; on needs --provider and --model")
+    p.add_argument("--provider", help="SkillSpector LLM provider")
+    p.add_argument("--model", help="SkillSpector LLM model (always required with a provider)")
     args = p.parse_args()
+
+    if args.scanner_llm:
+        set_scanner_llm(args.scanner_llm, args.provider, args.model)
+        return
 
     if args.list:
         m = load_manifest()

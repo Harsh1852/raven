@@ -201,6 +201,168 @@ def scan(path, llm=False, provider=None, model=None, timeout=TIMEOUT, announce=T
     return result
 
 
+# ── settings ─────────────────────────────────────────────────────────────────
+# Team minimum: manifest skill_search.scanner
+#   mode  off | auto | required   (required: no scanner → no install)
+#   llm   off | offer | on | required
+#         offer: ask in the terminal on CAUTION; on: team default, a person
+#         may turn it off; required: team minimum
+#   allowed_providers [..]  provider, model: the team's default LLM pass
+# Personal: .raven/skillscan.json {mode, llm: on|off, provider, model}
+#   only stricter than the team, only providers the team allows.
+# No scanner block in the manifest = no team minimum.
+#
+# LLM precedence, highest first:
+#   --no-llm > team required > --llm > personal setting > team default
+#   > CAUTION prompt (offer) > off
+# The LLM pass always needs a provider AND a model someone named. A model
+# from the team file that names Opus or Fable is not used (Rule 8): those
+# run only when the person types the model name.
+
+LOCAL_FILE = os.path.join(".raven", "skillscan.json")
+MODES = ("off", "auto", "required")
+TEAM_LLM = ("off", "offer", "on", "required")
+PROVIDER_OK = re.compile(r"^[a-z0-9][a-z0-9_.-]{0,40}$")
+MODEL_OK = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:/@+-]{0,120}$")
+NEEDS_TYPED = re.compile(r"opus|fable", re.IGNORECASE)
+
+
+def team_settings(manifest):
+    """The manifest's scanner block, cleaned. None when the team set nothing."""
+    sk = manifest.get("skill_search") if isinstance(manifest, dict) else None
+    sc = sk.get("scanner") if isinstance(sk, dict) else None
+    if not isinstance(sc, dict):
+        return None
+    allowed = sc.get("allowed_providers")
+    return {
+        "mode": sc.get("mode") if sc.get("mode") in MODES else "auto",
+        "llm": sc.get("llm") if sc.get("llm") in TEAM_LLM else "offer",
+        "allowed_providers": ([str(x) for x in allowed] if isinstance(allowed, list) else None),
+        "provider": sc.get("provider") if isinstance(sc.get("provider"), str) else None,
+        "model": sc.get("model") if isinstance(sc.get("model"), str) else None,
+    }
+
+
+def load_local(path=LOCAL_FILE):
+    """.raven/skillscan.json as a dict; {} when missing or unreadable."""
+    try:
+        with open(path, encoding="utf-8-sig") as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def save_local(data, path=LOCAL_FILE):
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2)
+        f.write("\n")
+    os.replace(tmp, path)
+
+
+def provider_refusal(team, provider, model):
+    """Why this provider/model can't be used, or None."""
+    if not provider or not PROVIDER_OK.match(provider):
+        return f"'{provider}' is not a provider name"
+    if not model:
+        return "a model name is required (the provider's default model is never used)"
+    if not MODEL_OK.match(model):
+        return f"'{model}' is not a model name"
+    allowed = (team or {}).get("allowed_providers")
+    if allowed is not None and provider not in allowed:
+        return (f"the team allows only {', '.join(allowed) or 'no providers'} "
+                f"(manifest skill_search.scanner.allowed_providers)")
+    return None
+
+
+def local_change_refusal(team, change):
+    """Why a personal change would go below the team minimum, or None.
+    change: {"mode": ...} or {"llm": "off"} or {"llm": "on", "provider", "model"}."""
+    if team is None:
+        team = {}
+    if "mode" in change:
+        if change["mode"] not in MODES:
+            return f"unknown mode '{change['mode']}'"
+        floor = team.get("mode")
+        if floor and MODES.index(change["mode"]) < MODES.index(floor):
+            return (f"the team minimum is mode '{floor}' "
+                    f"(manifest skill_search.scanner.mode); a personal setting can only be stricter")
+    if change.get("llm") == "off" and team.get("llm") == "required":
+        return "the team requires the LLM pass (manifest skill_search.scanner.llm = required)"
+    if change.get("llm") == "on":
+        return provider_refusal(team, change.get("provider"), change.get("model"))
+    return None
+
+
+def settings(manifest, local=None, llm_flag=None, provider=None, model=None):
+    """What this run does. llm_flag: True (--llm), False (--no-llm) or None.
+    Returns {mode, llm: run|offer|off, provider, model, why: [str], unmet}.
+    unmet: why a team-required LLM pass can't run (the install must stop), else None."""
+    team = team_settings(manifest)
+    local = load_local() if local is None else local
+    why = []
+
+    mode = "auto"
+    if team:
+        mode = team["mode"]; why.append(f"team mode {mode}")
+    lm = local.get("mode")
+    if lm in MODES and (not team or MODES.index(lm) >= MODES.index(team["mode"])):
+        if lm != mode:
+            why.append(f"personal mode {lm}")
+        mode = lm
+    elif lm in MODES:
+        why.append(f"personal mode {lm} ignored: below the team minimum")
+
+    # provider/model: typed (CLI) > personal > team
+    if provider or model:
+        prov, mod, src = provider or local.get("provider") or (team or {}).get("provider"), model, "command line"
+    elif local.get("provider"):
+        prov, mod, src = local.get("provider"), local.get("model"), "personal setting"
+    else:
+        prov, mod, src = (team or {}).get("provider"), (team or {}).get("model"), "team default"
+    if src == "team default" and mod and NEEDS_TYPED.search(mod):
+        why.append(f"team model {mod} not used: Opus/Fable run only when you type the name")
+        mod = None
+    refusal = provider_refusal(team, prov, mod) if (prov or mod) else "no provider or model set"
+
+    team_llm = (team or {}).get("llm", "offer")
+    local_llm = local.get("llm") if local.get("llm") in ("on", "off") else None
+    if llm_flag is False:
+        want, reason = "off", "--no-llm"
+    elif team_llm == "required":
+        want, reason = "run", "team requires the LLM pass"
+    elif llm_flag is True:
+        want, reason = "run", "--llm"
+    elif local_llm:
+        want, reason = ("run" if local_llm == "on" else "off"), f"personal setting llm {local_llm}"
+    elif team and team_llm in ("on", "off"):
+        want, reason = ("run" if team_llm == "on" else "off"), f"team default llm {team_llm}"
+    elif team_llm == "offer":
+        want, reason = "offer", "asks on CAUTION"
+    else:
+        want, reason = "off", "default"
+    unmet = None
+    if want != "off" and refusal:
+        reason += f", but no LLM pass: {refusal}"
+        if team_llm == "required":
+            unmet = f"the team requires the LLM pass and {refusal}"
+        want = "off"
+    if mode == "off":
+        why.append("LLM off (the scanner is off)")
+        unmet = None
+    else:
+        why.append(f"LLM {want} ({reason})")
+    if want == "off" or mode == "off":
+        prov = mod = None
+    elif src:
+        why.append(f"provider {prov}, model {mod} from the {src}")
+    return {"mode": mode, "llm": want if mode != "off" else "off",
+            "provider": prov, "model": mod, "why": why,
+            "unmet": unmet}
+
+
 def main():
     p = argparse.ArgumentParser(description="Scan a skill folder with NVIDIA SkillSpector.")
     p.add_argument("path", help="skill folder")

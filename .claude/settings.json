@@ -35,6 +35,11 @@
             "type": "command",
             "command": "python3 \"${CLAUDE_PROJECT_DIR:-.}/scripts/ops/hook-run.py\" scripts/guards/push-approve.py",
             "timeout": 5
+          },
+          {
+            "type": "command",
+            "command": "python3 \"${CLAUDE_PROJECT_DIR:-.}/scripts/ops/hook-run.py\" scripts/ops/skillscan_mode.py",
+            "timeout": 5
           }
         ]
       }

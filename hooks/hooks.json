@@ -33,6 +33,11 @@
             "type": "command",
             "timeout": 5,
             "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/scripts/ops/hook-run.py\" scripts/guards/push-approve.py"
+          },
+          {
+            "type": "command",
+            "timeout": 5,
+            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/scripts/ops/hook-run.py\" scripts/ops/skillscan_mode.py"
           }
         ]
       }
