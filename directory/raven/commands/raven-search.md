@@ -9,7 +9,8 @@ Search for skills, audit them, and install with approval.
 ```
 /raven-search {query}           ← search
 /raven-search --install {id}    ← install with audit + approval
-/raven-search --list            ← show approved skills
+/raven-search --list            ← show approved skills and each skill folder's scan state
+/raven-search --rescan {name}   ← scan an installed skill folder again (--rescan --all: every folder)
 ```
 
 ## Steps
@@ -34,9 +35,9 @@ Script will:
 3. If .claude/skills/{name}/ already exists: from the same source it is an update that replaces
    the whole folder; from another source, or one Raven has no record of, it refuses ("remove it first")
 4. Fetch the skill's whole folder (root SKILL.md only for `owner/repo`)
-5. Run the security audit on every text file
+5. Run the security audit on every text file, then NVIDIA SkillSpector (see "SkillSpector check")
 6. List the files and show the first 15 lines of SKILL.md
-7. Block if critical issues found
+7. Block if critical issues found, or if SkillSpector says DO_NOT_INSTALL
 8. Stop with "Not installed: approve it in your own terminal" (exit code 2).
    Claude's shell has no terminal, so the script never asks there and never reads piped input.
 
@@ -46,9 +47,63 @@ Then:
    (if an older Git Bash window says "Not installed" too: `winpty python3 ...`)
 11. They answer yes or no there. Never pipe an answer in or answer for them.
 12. On yes the script writes .claude/skills/{name}/ and the manifest together: it adds the skill to
-   manifest.approved_skills and records its ID in `skill_search.installed`. If either step fails,
-   both are left as they were.
+   manifest.approved_skills, records its ID in `skill_search.installed` and its scan in
+   `skill_search.scans`. If either step fails, both are left as they were.
 13. Run `--list` to confirm, then remind them to restart Claude Code
+
+### SkillSpector check
+`scripts/guards/skill-scan.py` runs NVIDIA SkillSpector (Apache 2.0) on the downloaded folder:
+`skillspector scan <dir> --no-llm --format json`. Its `risk_assessment.recommendation` decides:
+DO_NOT_INSTALL blocks, CAUTION warns, SAFE passes. Raven's own patterns always run too.
+
+Install it (Python 3.12 or 3.13): `uv tool install --python 3.13 skillspector`.
+If it is missing, fails or writes a bad report, the install says so, writes `skill_scan_fallback`
+to `.raven/audit/YYYY-MM-DD.log`, and Raven's patterns decide alone. On Windows, WDAC can block
+its native modules (yara-python, ormsgpack); that is the same fallback.
+
+Where data goes: even with `--no-llm`, SkillSpector looks package names up on OSV.dev unless
+`SKILLSPECTOR_OSV_DB_PATH` points at a local database. File contents leave the machine only
+when the LLM pass is on, and only to the provider and model Raven passes in
+(`SKILLSPECTOR_PROVIDER` / `SKILLSPECTOR_MODEL`). Each scan prints where its data goes.
+
+### LLM pass
+Off unless a provider AND a model are set; a provider's default model is never used, so Opus
+or Fable run only when someone types the name. When both are set and nothing else says on or
+off, a CAUTION result offers the LLM pass; only a person in a real terminal can say yes.
+
+For one run: `--llm` / `--no-llm`, with `--provider` and `--model`.
+Highest first: `--no-llm` > team `llm: required` > `--llm` > personal setting > team default >
+the CAUTION offer > off.
+
+### SkillSpector settings
+Team minimum, in .raven/manifest.json:
+`"skill_search": {"scanner": {"mode": "auto", "llm": "offer", "allowed_providers": ["ollama"],
+"provider": "ollama", "model": "llama3.1"}}`
+- `mode`: `off` (patterns only), `auto` (SkillSpector when it runs), `required` (no SkillSpector, no install)
+- `llm`: `off`, `offer`, `on` (team default), `required` (no provider and model, no install)
+No `scanner` block means no team minimum.
+
+Personal settings live in `.raven/skillscan.json` (gitignored). They may only be stricter than the
+team's and may only use providers the team allows. The developer changes them by typing one of
+these as the whole message (the `skillscan_mode.py` hook acts on nothing else; pasted or quoted
+text does nothing):
+- `skillscan llm on <provider> <model>` · `skillscan llm off`
+- `skillscan off` · `skillscan auto` · `skillscan required`
+- `skillscan status`
+
+Or in their own terminal: `python3 .claude/scripts/skill-search.py --scanner-llm on --provider P --model M`
+(or `--scanner-llm off`), which asks yes or no before saving.
+Never change these settings yourself, and never edit .raven/skillscan.json or the manifest's
+`scanner` block. When asked in other words, tell the developer which phrase to type.
+
+### Rescan and list
+`--rescan {name}` or `--rescan --all` scans folders in .claude/skills/ in place, with the same
+settings. It labels folders Raven did not install and says if a folder changed since its last
+scan. It prints every result and never deletes anything. The new scan records are saved only
+after a yes typed in the developer's own terminal, so give them the command it prints.
+
+`--list` shows each skill folder: ✅ scanned (scanner, result, date), ⚠ changed since scan,
+? never scanned.
 
 ### Turning skills.sh off
 In .raven/manifest.json, leave "skills.sh" out of `skill_search.sources`:
@@ -58,4 +113,4 @@ In .raven/manifest.json, leave "skills.sh" out of `skill_search.sources`:
 Remind developer:
 - Review full SKILL.md before using
 - Pin to commit hash for production use
-- Re-audit on every update
+- Re-audit on every update (`--rescan {name}`)

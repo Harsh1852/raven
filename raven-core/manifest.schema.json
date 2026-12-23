@@ -607,7 +607,7 @@
     },
     "skill_search": {
       "type": "object",
-      "description": "/raven-search settings. sources: where it looks (leave one out to turn it off; no setting means all three). installed: where each installed skill came from.",
+      "description": "/raven-search settings. sources: where it looks (leave one out to turn it off; no setting means all three). installed: where each installed skill came from. scanner: team minimum for the SkillSpector check. scans: each skill folder's last scan.",
       "properties": {
         "_note": { "type": "string" },
         "sources": {
@@ -619,6 +619,39 @@
           "type": "object",
           "description": "Skill folder name -> the ID it was installed from. Written by /raven-search, which uses it to tell an update from a different skill with the same name.",
           "additionalProperties": { "type": "string" }
+        },
+        "scanner": {
+          "type": "object",
+          "description": "Team minimum for the NVIDIA SkillSpector check (scripts/guards/skill-scan.py). A person's .raven/skillscan.json may only be stricter. No scanner block means no team minimum.",
+          "properties": {
+            "mode": { "enum": ["off", "auto", "required"], "description": "off: Raven's patterns only. auto: SkillSpector when installed, else patterns with a warning. required: no SkillSpector, no install." },
+            "llm": { "enum": ["off", "offer", "on", "required"], "description": "SkillSpector's LLM pass. offer: asked in the terminal on CAUTION. on: team default, a person may turn it off. required: always, or no install." },
+            "allowed_providers": { "type": "array", "items": { "type": "string" }, "uniqueItems": true, "description": "SKILLSPECTOR_PROVIDER values a person may pick. Absent: any." },
+            "provider": { "type": "string", "description": "Team default provider for the LLM pass." },
+            "model": { "type": "string", "description": "Team default model. Required with provider. An Opus or Fable model here is not used: those run only when a person types the name." }
+          },
+          "additionalProperties": false
+        },
+        "scans": {
+          "type": "object",
+          "description": "Skill folder name -> its last scan. Written by /raven-search --install and --rescan; --list compares sha256 with the folder to show changed skills.",
+          "additionalProperties": {
+            "type": "object",
+            "properties": {
+              "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+              "scanner": { "enum": ["skillspector", "raven-patterns"] },
+              "version": { "type": ["string", "null"] },
+              "result": { "enum": ["pass", "warn", "block", "patterns-only"] },
+              "llm": {
+                "type": ["object", "null"],
+                "properties": { "provider": { "type": "string" }, "model": { "type": "string" } },
+                "additionalProperties": false
+              },
+              "date": { "type": "string", "format": "date" }
+            },
+            "required": ["sha256", "scanner", "result", "date"],
+            "additionalProperties": false
+          }
         }
       },
       "additionalProperties": false
