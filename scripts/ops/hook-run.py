@@ -131,6 +131,11 @@ def main() -> int:
     # from stdin (memory-card-hook does, for the session id). A script run by
     # hand or by another script does not get this and never waits on stdin.
     os.environ["RAVEN_HOOK_RUN"] = os.path.basename(script)
+    if os.name == "nt":
+        # On Windows os.execv does not replace this process: it starts the script and
+        # exits here with 0 at once, so the script's exit code (exit 2 = block/deny)
+        # was lost. Run it as a child instead; stdin/stdout/stderr are inherited.
+        return subprocess.run([sys.executable, script, *sys.argv[2:]]).returncode
     os.execv(sys.executable, [sys.executable, script, *sys.argv[2:]])
     return 0
 
