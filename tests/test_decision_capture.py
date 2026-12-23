@@ -413,6 +413,26 @@ class TestAgentHandledTurns(VaultBase):
         self.assertEqual(cap.prompt_turns(self.transcript), [("We decided to use Redis for sessions.", False)])
 
 
+class TestHubLock(unittest.TestCase):
+    def test_windows_delete_pending_is_treated_as_busy(self):
+        # Windows: creating the lock file while another process deletes it raises
+        # PermissionError. That must mean "wait and retry", not a crash.
+        with tempfile.TemporaryDirectory() as td:
+            hub = Path(td) / "p.md"
+            real_open, calls = os.open, []
+
+            def flaky_open(path, flags, *a):
+                calls.append(path)
+                if len(calls) == 1:
+                    raise PermissionError(13, "Permission denied", path)
+                return real_open(path, flags, *a)
+
+            with mock.patch.object(vc.os, "open", flaky_open), vc.hub_lock(hub):
+                self.assertTrue(vc.hub_lock_path(hub).exists())
+            self.assertEqual(len(calls), 2)
+            self.assertFalse(vc.hub_lock_path(hub).exists())
+
+
 class TestConflictHint(unittest.TestCase):
     def test_card_rule_and_question_offer_to_replace_a_conflicting_decision(self):
         with tempfile.TemporaryDirectory() as td:

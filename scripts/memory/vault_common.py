@@ -698,7 +698,9 @@ class hub_lock:
                 os.close(fd)
                 hub_lock._held[self.key] = 1
                 return self
-            except FileExistsError:
+            except (FileExistsError, PermissionError):
+                # PermissionError: on Windows, creating a file that another process is
+                # deleting at that moment fails this way. Busy, like FileExistsError.
                 try:
                     if time.time() - self.path.stat().st_mtime > HUB_LOCK_STALE_SEC:
                         self.path.unlink()
@@ -751,7 +753,16 @@ def write_text_exact(path: pathlib.Path, text: str, encoding: str, newline: str 
     tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
     try:
         tmp.write_bytes(data)
-        os.replace(tmp, path)
+        # On Windows the rename fails while another process has the target open
+        # (a reader, a sync client): retry briefly, as _atomic_write_text does.
+        for attempt in range(5):
+            try:
+                os.replace(tmp, path)
+                break
+            except PermissionError:
+                if attempt == 4:
+                    raise
+                time.sleep(0.05 * (attempt + 1))
     finally:
         try:
             tmp.unlink()
