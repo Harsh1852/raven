@@ -98,8 +98,9 @@ class TestMemoryCard(unittest.TestCase):
         self.assertIn("confirm P<n> --supersedes D<n>", text)
         self.assertIn("reject P<n>", text)
         # look up decisions the full lines miss; the hub holds them, not the settings file
-        self.assertIn("Before answering about or editing an area the full lines miss: "
-                      'decision.py show D<n> (or memory-search.py "<words>")', text)
+        self.assertIn("Before answering about or editing an area: memory-search.py --related <file or topic>",
+                      text)
+        self.assertIn('decision.py show D<n> (or memory-search.py "<words>") for short or also-live lines', text)
         self.assertIn("Decisions are in the hub; .raven/decisions.json is settings.", text)
         self.assertNotIn("when asked", text)
         # The scripts folder, written once: the absolute path of the scripts next to the
@@ -112,7 +113,8 @@ class TestMemoryCard(unittest.TestCase):
         self.assertNotIn("CLAUDE_PLUGIN_ROOT", text)
         self.assertNotIn("superseded", text)
         rules = text[text.index("## Agent rules"):].rstrip()
-        self.assertLess(len(rules) - len(here), 850)  # about 1,250 before H0; the path adds its length
+        # about 1,250 before H0; the path adds its length; H3's related check adds about 210
+        self.assertLess(len(rules) - len(here), 1100)
         # the Scripts line comes before the first rule that names a script
         self.assertLess(rules.index("Run each script"), rules.index("decision.py show"))
 
@@ -356,7 +358,7 @@ class TestCardTiersH0(unittest.TestCase):
         self.assertEqual(card.block("Open decisions"), ["- (none)"])
         self.assertEqual(card.block("Open questions"), ["- (none)"])
         here = (ROOT / "scripts" / "memory").resolve().as_posix()
-        self.assertLess(len(card.text) - len(here), 1100)  # without the path; pre-H0 ~1,470
+        self.assertLess(len(card.text) - len(here), 1320)  # without the path; pre-H0 ~1,470
 
     def test_five_short_all_in_full(self):
         ranked = dated(5, lambda i: f"use tool {i}")
@@ -579,6 +581,49 @@ class TestCardTiersH0(unittest.TestCase):
             self.assertNotIn("topics", hint)
         self.assertGreater(got["hints"], 0)
 
+    # ── H3: the related check, folded into the lookup rule ──
+    def _rules(self, settings=None, related_ok=True):
+        with mock.patch.object(vc, "_search_related_supported", return_value=related_ok):
+            text = CardRun(hub(dated(3, medium)), settings=settings).text
+        return text[text.index("## Agent rules"):].rstrip()
+
+    def test_related_check_is_part_of_the_lookup_rule(self):
+        rules = self._rules()
+        line = [ln for ln in rules.splitlines() if ln.startswith("- Before answering")]
+        self.assertEqual(len(line), 1)                           # one rule, not two
+        self.assertIn("decision.py show D<n>", line[0])
+        # questions too, not only edits
+        self.assertIn("Before answering about or editing an area: memory-search.py --related <file or topic> "
+                      "(e.g. --related orders) once per topic per session", line[0])
+        self.assertIn('(exit 3 = could not check, not "none")', line[0])
+        self.assertIn("Against a live decision? Name it, ask before editing "
+                      "(keep it / replace D<n> / change the request)", line[0])
+        self.assertIn("Only related? Mention it.", line[0])
+
+    def test_related_off_removes_only_the_related_part(self):
+        for setting in ('{"related": "off"}', '{"related": "OFF", "auto": "propose"}'):
+            rules = self._rules(settings=setting)
+            self.assertNotIn("--related", rules, setting)
+            self.assertNotIn("ask before editing", rules)
+            self.assertIn("decision.py show D<n>", rules)        # the H0 lookup stays
+        self.assertIn("--related", self._rules(settings='{"related": "on"}'))
+        self.assertIn("--related", self._rules(settings="not json"))
+
+    def test_no_related_rule_when_the_script_lacks_it(self):
+        rules = self._rules(related_ok=False)
+        self.assertNotIn("--related", rules)
+        self.assertIn("decision.py show D<n>", rules)
+
+    def test_the_real_memory_search_has_related(self):
+        self.assertTrue(vc._search_related_supported())
+
+    def test_rules_size_with_and_without_the_related_part(self):
+        here = vc._card_scripts_dir()
+        on, off = self._rules(), self._rules(settings='{"related": "off"}')
+        self.assertLess(len(off) - len(here), 850)
+        self.assertLess(len(on) - len(here), 1100)
+        self.assertLess(len(on) - len(off), 260)
+
     # ── settings ──
     def test_budgets_come_from_decisions_json(self):
         ranked = dated(30, medium)
@@ -615,7 +660,7 @@ class TestCardTiersH0(unittest.TestCase):
         self.assertIn("decision.py show D<n>", with_show)
         self.assertNotIn("decision.py show", without)
         self.assertIn('full text: in the hub; memory-search.py "<words>"', without)
-        self.assertIn('the full lines miss: memory-search.py "<words>"', without)
+        self.assertIn('and memory-search.py "<words>" for short or also-live lines', without)
 
     def test_the_real_decision_py_has_show(self):
         self.assertTrue(vc._decision_show_supported())

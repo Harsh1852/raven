@@ -15,7 +15,10 @@ Searches, for the project (default: from .raven/manifest.json or git):
 Never searched: sessions/raw/, projects/.history/.
 
 A line matches when it holds every word (case-insensitive); --any means at
-least one. Results come back best first: live decisions, other hub lines,
+least one. When no line holds every word (and --any was not given), the search
+is retried once with any of the words, common and short words left out
+(RETRY_STOP_WORDS, under 3 characters); that output says so and shows how many
+of the words each line holds. Results come back best first: live decisions, other hub lines,
 decision notes, concept notes, session notes; newer before older; replaced
 decisions last and marked. Printed lines are passed through the secret masker.
 
@@ -25,6 +28,7 @@ sessions that wrote files of that topic. Read-only too; see related().
 
 Exit codes: 0 results printed, 1 searched, nothing matched, 2 bad input,
 3 search unavailable (nothing was searched, or it could not be done safely).
+Exit 3 also prints "could not check: …" on stdout: it is not "no decisions".
 """
 from __future__ import annotations
 
@@ -42,6 +46,12 @@ if str(_HERE) not in sys.path:
 import vault_common as vc  # noqa: E402
 
 DEFAULT_LIMIT = 8
+RETRY_MIN_LEN = 3
+RETRY_STOP_WORDS = frozenset("""
+    the a an is are was were be been being how what which who whom why when where should
+    would could can do does did we our us you your i me my in of to for and or not no it its
+    this that these those with on at by from as about into than then there here has have had
+    will shall may might must any all some project projects""".split())
 LINE_MAX = 200
 QUERY_ECHO_MAX = 60
 MAX_FILE_BYTES = 512 * 1024
@@ -289,6 +299,20 @@ def search(
     return hits[:limit], len(hits), stats, notes
 
 
+def retry_terms(query: str) -> list[str]:
+    """Words worth an any-word retry: no stop words, none under RETRY_MIN_LEN characters."""
+    words = list(dict.fromkeys(query.lower().split()))
+    return [w for w in words if len(w.strip(".,;:!?\"'()")) >= RETRY_MIN_LEN
+            and w.strip(".,;:!?\"'()") not in RETRY_STOP_WORDS]
+
+
+def _could_not_check(out, err, exc) -> int:
+    """Exit 3: one clear line on stdout (where an agent reads), the detail on stderr."""
+    print(f"memory-search: could not check: {exc} (this is not the same as \"no decisions\")", file=out)
+    print(f"memory-search: UNAVAILABLE — {exc}", file=err)
+    return 3
+
+
 def _mask(text: str) -> str:
     res = vc.redact_text_checked(text)
     if res is None:  # checked in search(); never print unmasked
@@ -527,8 +551,7 @@ def run(argv: list[str], *, root: Optional[pathlib.Path] = None, out=None, err=N
                                   show_all=args.show_all)
             masked = [_mask(ln) for ln in lines]
         except Unavailable as exc:
-            print(f"memory-search: UNAVAILABLE — {exc}", file=err)
-            return 3
+            return _could_not_check(out, err, exc)
         for ln in masked:
             print(ln, file=out)
         return code
@@ -551,21 +574,39 @@ def run(argv: list[str], *, root: Optional[pathlib.Path] = None, out=None, err=N
         )
         shown_query = _clip(_mask(args.query), QUERY_ECHO_MAX)
         files = f"{stats['searched']} file{'s' if stats['searched'] != 1 else ''}"
+        all_words = list(dict.fromkeys(args.query.lower().split()))
+        retry: list[str] = []
+        if total == 0 and not args.any_mode and len(all_words) > 1:
+            retry = retry_terms(args.query)
+            if retry:
+                hits, total, stats, notes = search(
+                    " ".join(retry), project=project, limit=args.limit, any_mode=True,
+                    all_projects=args.all_projects,
+                )
         if total == 0:
-            print(f"memory-search: no results for '{shown_query}' in {scope} (searched {files})", file=out)
+            tried = f" (also tried any of: {_clip(_mask(' '.join(retry)), QUERY_ECHO_MAX)})" if retry else ""
+            print(f"memory-search: no results for '{shown_query}' in {scope}{tried} (searched {files})",
+                  file=out)
             for n in notes:
                 print(f"note: {n}", file=out)
             return 1
         lines = []
         for i, h in enumerate(hits, 1):
             label = _LABELS.get(h.kind, h.kind)
-            lines.append(f"[{i}] {label} {h.rel}:{h.line_no}  {_clip(_mask(h.text))}")
+            count = f"  ({h.terms} of {len(retry)} words)" if retry else ""
+            lines.append(f"[{i}] {label} {h.rel}:{h.line_no}  {_clip(_mask(h.text))}{count}")
     except Unavailable as exc:
-        print(f"memory-search: UNAVAILABLE — {exc}", file=err)
-        return 3
+        return _could_not_check(out, err, exc)
 
     noun = "result" if total == 1 else "results"
-    print(f"memory-search: {total} {noun} for '{shown_query}' in {scope} (searched {files})", file=out)
+    if retry:
+        skipped = [w for w in all_words if w not in retry]
+        skip_note = f" (skipped common or short words: {', '.join(skipped)})" if skipped else ""
+        print(f"memory-search: no line has all {len(all_words)} words; showing lines with any of "
+              f"'{_clip(_mask(' '.join(retry)), QUERY_ECHO_MAX)}'{_mask(skip_note)}", file=out)
+        print(f"memory-search: {total} {noun} with any of those words in {scope} (searched {files})", file=out)
+    else:
+        print(f"memory-search: {total} {noun} for '{shown_query}' in {scope} (searched {files})", file=out)
     for ln in lines:
         print(ln, file=out)
     if total > len(hits):

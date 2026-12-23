@@ -664,6 +664,42 @@ def _card_scripts_dir() -> str:
     return pathlib.Path(__file__).resolve().parent.as_posix()
 
 
+def _search_related_supported() -> bool:
+    """True when the memory-search.py next to this file has --related (Stage H2)."""
+    try:
+        text = (pathlib.Path(__file__).resolve().parent / "memory-search.py").read_text(encoding="utf-8")
+    except OSError:
+        return False
+    return '"--related"' in text
+
+
+def _card_related_on(root: pathlib.Path) -> bool:
+    """The related-check part of the lookup rule: on unless .raven/decisions.json says
+    "related": "off", and only when memory-search.py supports --related."""
+    try:
+        cfg = json.loads((root / ".raven" / "decisions.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        cfg = {}
+    if isinstance(cfg, dict) and str(cfg.get("related", "on")).lower() == "off":
+        return False
+    return _search_related_supported()
+
+
+def _card_lookup_rule(show_ok: bool, related_on: bool) -> str:
+    """One rule for looking decisions up: shortened / also-live lines (H0) and, before
+    editing, the --related check that asks before going against a live decision (H3)."""
+    search_any = 'memory-search.py "<words>"'
+    lookup = f"decision.py show D<n> (or {search_any})" if show_ok else search_any
+    if not related_on:
+        return (f"- Before answering about or editing an area the full lines miss: {lookup} "
+                f"for short or also-live lines that may apply.\n")
+    return (f"- Before answering about or editing an area: memory-search.py --related <file or topic> "
+            f"(e.g. --related orders) once per topic per session, and {lookup} for short or also-live "
+            f"lines that may apply (exit 3 = could not check, not \"none\"). Against a live decision? "
+            f"Name it, ask before editing (keep it / replace D<n> / change the request). Only related? "
+            f"Mention it.\n")
+
+
 def _card_budgets(root: pathlib.Path) -> tuple[int, int]:
     """(decision tokens, question tokens) from .raven/decisions.json; 0 = no limit.
     A missing, negative or non-integer value falls back to the default."""
@@ -1155,8 +1191,7 @@ def write_memory_card(
     d_lines = d_list.fill(d_eff).lines()
     q_lines = q_list.fill(q_eff).lines()
 
-    search_any = 'memory-search.py "<words>"'
-    lookup = f"decision.py show D<n> (or {search_any})" if show_ok else search_any
+    lookup_rule = _card_lookup_rule(show_ok, _card_related_on(root))
     body = (
         f"schema: {CARD_SCHEMA}\n"
         f"status: {status}\n"
@@ -1177,8 +1212,7 @@ def write_memory_card(
         f"hub; .raven/decisions.json is settings.\n"
         f"- Run each script named on this card as python3 \"{_card_scripts_dir()}/<script>\" "
         f"(not ./scripts).\n"
-        f"- Before answering about or editing an area the full lines miss: {lookup} "
-        f"for short or also-live lines that may apply.\n"
+        f"{lookup_rule}"
         f"{decision_rule}"
         f"{proposal_rule}"
     )

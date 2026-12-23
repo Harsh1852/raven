@@ -115,9 +115,13 @@ class TestMatching(SearchBase):
 
     def test_all_words_must_share_a_line_by_default(self):
         self.seed()
-        rc, out, _ = self.run_search("sqlite redis")
-        self.assertEqual(rc, 1)
-        self.assertIn("no results", out)
+        rc, out, _ = self.run_search("sqlite redis")       # no line has both: any-word retry
+        self.assertEqual(rc, 0)
+        self.assertIn("no line has all 2 words; showing lines with any of 'sqlite redis'", out)
+        rc, out, _ = self.run_search("sqlite simple")      # one line has both: no retry
+        self.assertEqual(rc, 0)
+        self.assertNotIn("no line has all", out)
+        self.assertNotIn(" of 2 words)", out)
 
     def test_any_mode_matches_either_word(self):
         self.seed()
@@ -278,7 +282,9 @@ class TestSecrets(SearchBase):
         with mock.patch.object(vc, "redact_text_checked", return_value=None):
             rc, out, err = self.run_search("cache")
         self.assertEqual(rc, 3)
-        self.assertEqual(out, "")
+        self.assertTrue(out.startswith("memory-search: could not check: secret masking is unavailable"))
+        self.assertIn('(this is not the same as "no decisions")', out)
+        self.assertNotIn("cache", out)                       # no result lines
         self.assertIn("UNAVAILABLE", err)
         self.assertNotIn("cache layer holds", err)
 
@@ -561,12 +567,16 @@ class TestRelated(SearchBase):
         self.seed_related()
         with mock.patch.object(vc, "_load_redactor", return_value=None):
             rc, out, err = self.rel("--related", "orders")
-        self.assertEqual((rc, out), (3, ""))
+        self.assertEqual(rc, 3)
+        self.assertIn("could not check: secret masking is unavailable", out)
+        self.assertNotIn("orders rule", out)
         self.assertIn("UNAVAILABLE", err)
 
     def test_no_notes_for_the_project_is_unavailable(self):
         rc, out, err = self.rel("--related", "orders", project="nobody")
-        self.assertEqual((rc, out), (3, ""))
+        self.assertEqual(rc, 3)
+        self.assertIn('could not check: no memory notes found for project \'nobody\'', out)
+        self.assertIn('(this is not the same as "no decisions")', out)
         self.assertIn("no memory notes found for project 'nobody'", err)
 
     def test_bad_input_exits_2(self):
@@ -575,6 +585,69 @@ class TestRelated(SearchBase):
                      ("--related", "orders", "--all-projects"), ("cache", "--all")):
             rc, _, _ = self.rel(*argv)
             self.assertEqual(rc, 2, argv)
+
+
+class TestAnyWordRetry(SearchBase):
+    """A plain search with no all-words line retries once with any meaningful word."""
+
+    def hub(self, extra=""):
+        self.write(self.projects / f"{PROJECT}.md",
+                   "## Key decisions\n"
+                   "- D4 · 2026-12-04 · Prices are stored as integer cents everywhere; no floats for money.\n"
+                   "- D3 · 2026-12-03 · Money helpers return Decimal, never float\n"
+                   "- D2 · 2026-12-02 · Tests use fixtures\n" + extra)
+
+    def test_retry_finds_lines_and_labels_them(self):
+        self.hub()
+        rc, out, _ = self.run_search("How should money be stored in this project?")
+        self.assertEqual(rc, 0)
+        lines = out.splitlines()
+        self.assertEqual(lines[0], "memory-search: no line has all 8 words; showing lines with any of "
+                                   "'money stored' (skipped common or short words: how, should, be, in, "
+                                   "this, project?)")
+        self.assertIn("results with any of those words", lines[1])
+        self.assertTrue(lines[2].startswith("[1] decision ") and lines[2].endswith("(2 of 2 words)"), lines[2])
+        self.assertIn("Prices are stored as integer cents", lines[2])   # both words rank first
+        self.assertIn("(1 of 2 words)", out)
+        self.assertNotIn("fixtures", out)
+
+    def test_only_stop_and_short_words_means_no_retry(self):
+        self.hub()
+        rc, out, _ = self.run_search("how is it to be", )
+        self.assertEqual(rc, 1)
+        self.assertIn("no results for 'how is it to be'", out)
+        self.assertNotIn("also tried", out)
+
+    def test_retry_with_nothing_found_exits_1_and_says_what_it_tried(self):
+        self.hub()
+        rc, out, _ = self.run_search("zebra giraffe")
+        self.assertEqual(rc, 1)
+        self.assertIn("(also tried any of: zebra giraffe)", out)
+
+    def test_one_word_query_is_not_retried(self):
+        self.hub()
+        rc, out, _ = self.run_search("zebra")
+        self.assertEqual(rc, 1)
+        self.assertNotIn("also tried", out)
+
+    def test_any_mode_is_unchanged(self):
+        self.hub()
+        rc, out, _ = self.run_search("money zebra", "--any")
+        self.assertEqual(rc, 0)
+        self.assertNotIn("no line has all", out)
+        self.assertNotIn(" words)", out)
+
+    def test_retry_results_are_masked(self):
+        self.hub("- D1 · 2026-12-01 · money key sk-" + "A" * 24 + "\n")
+        rc, out, _ = self.run_search("money zebra")
+        self.assertEqual(rc, 0)
+        self.assertNotIn("sk-" + "A" * 24, out)
+        self.assertIn("[REDACTED", out)
+
+    def test_retry_terms_helper(self):
+        self.assertEqual(ms.retry_terms("How should money be stored in this project?"), ["money", "stored"])
+        self.assertEqual(ms.retry_terms("the a of"), [])
+        self.assertEqual(ms.retry_terms("db id api"), ["api"])           # under 3 characters dropped
 
 
 if __name__ == "__main__":
