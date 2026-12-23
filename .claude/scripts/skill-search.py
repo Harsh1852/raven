@@ -241,6 +241,75 @@ def audit(files):
                 warns.append(f"⚠️  WARN: {msg} ({rel})")
     return blocked, warns
 
+def write_temp(files):
+    """The downloaded files in a new temporary folder, for the scanner. The caller removes it."""
+    tmp = tempfile.mkdtemp(prefix="raven-skill-")
+    for rel, data in files.items():
+        path = os.path.join(tmp, *rel.split("/"))
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "wb") as f:
+            f.write(data)
+    return tmp
+
+def show_scan(r):
+    icon = {"pass": f"{G}✅", "warn": f"{Y}⚠️ ", "block": f"{R}❌", "fallback": f"{Y}⚠️ "}[r["verdict"]]
+    score = f", score {r['score']}" if r.get("score") is not None else ""
+    print(f"  {icon} SkillSpector {r.get('version') or ''}: {r.get('recommendation') or r['reason']}{score}{N}")
+    for line in r["findings"] + r["notes"]:
+        print(f"      {line}")
+
+def check(files, llm_flag=None, provider=None, model=None):
+    """Raven's patterns, then SkillSpector as the team and personal settings say.
+    Returns (blocked, warns, scan): scan is SkillSpector's result, or None if it did not run."""
+    blocked, warns = audit(files)
+    ss = load_skill_scan()
+    if ss is None:
+        warns.append("⚠️  WARN: skill-scan.py not found; Raven's patterns only")
+        return blocked, warns, None
+    cfg = ss.settings(load_manifest(), llm_flag=llm_flag, provider=provider, model=model)
+    if cfg["mode"] == "off":
+        warns.append("⚠️  WARN: SkillSpector is off (skillscan settings); Raven's patterns only")
+        return blocked, warns, None
+    if llm_flag and cfg["llm"] != "run":
+        why_llm = next((w for w in cfg["why"] if w.startswith("LLM ")), "")
+        warns.append(f"⚠️  WARN: --llm not used: {why_llm}")
+    if cfg["unmet"]:
+        warns.append(f"❌ BLOCKED: {cfg['unmet']}")
+        return True, warns, None
+    tmp = write_temp(files)
+    try:
+        run_llm = cfg["llm"] == "run"
+        print()
+        r = ss.scan(tmp, llm=run_llm, provider=cfg["provider"], model=cfg["model"])
+        show_scan(r)
+        if r["verdict"] == "warn" and cfg["llm"] == "offer":
+            print(f"\n  {ss.destination(True, cfg['provider'], cfg['model'])}")
+            if not stdin_is_terminal():
+                print(f"  {Y}SkillSpector says CAUTION. To add its LLM pass, run this in your own terminal "
+                      f"with --llm.{N}")
+            else:
+                print(f"{Y}  SkillSpector says CAUTION. Run its LLM pass? (yes/no):{N} ", end="", flush=True)
+                try:
+                    yes = input().strip().lower() == "yes"
+                except EOFError:
+                    yes = False
+                if yes:
+                    r = ss.scan(tmp, llm=True, provider=cfg["provider"], model=cfg["model"])
+                    show_scan(r)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    if r["verdict"] == "fallback":
+        if cfg["mode"] == "required":
+            warns.append(f"❌ BLOCKED: SkillSpector is required (skillscan settings) but did not run: {r['reason']}")
+            return True, warns, r
+        warns.append(f"⚠️  WARN: SkillSpector did not run ({r['reason']}); Raven's patterns only")
+    elif r["verdict"] == "block":
+        warns.append(f"❌ BLOCKED: SkillSpector says DO_NOT_INSTALL")
+        blocked = True
+    elif r["verdict"] == "warn":
+        warns.append(f"⚠️  WARN: SkillSpector says CAUTION")
+    return blocked, warns, r
+
 def stdin_is_terminal():
     if not (sys.stdin and sys.stdin.isatty()):
         return False
@@ -395,6 +464,11 @@ def main():
     p.add_argument("--list", action="store_true")
     p.add_argument("--scanner-llm", choices=("on", "off"),
                    help="personal SkillSpector LLM setting; on needs --provider and --model")
+    llm = p.add_mutually_exclusive_group()
+    llm.add_argument("--llm", dest="llm", action="store_const", const=True,
+                     help="this install: run SkillSpector's LLM pass (needs a provider and model)")
+    llm.add_argument("--no-llm", dest="llm", action="store_const", const=False,
+                     help="this install: no LLM pass, whatever the settings say")
     p.add_argument("--provider", help="SkillSpector LLM provider")
     p.add_argument("--model", help="SkillSpector LLM model (always required with a provider)")
     args = p.parse_args()
@@ -459,7 +533,7 @@ def main():
             print(f"{R}❌ Could not fetch {fn}: {why(e)}{N}"); sys.exit(1)
         bucket = "anthropic" if owner.lower() == "anthropics" else "community"
 
-        blocked, warns = audit(files)
+        blocked, warns, scan = check(files, args.llm, args.provider, args.model)
         [print(f"  {w}") for w in warns] if warns else print(f"  {G}✅ No issues{N}")
 
         listing = ", ".join(sorted(files))
