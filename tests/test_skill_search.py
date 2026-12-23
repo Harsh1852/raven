@@ -438,25 +438,30 @@ KIT_FILES = {"SKILL.md": b"---\nname: foo\n---\n# Foo\n", "scripts/run.py": b"pr
 
 
 class FakeSkillSpector:
-    """Stands in for subprocess.run: `--version`, and `scan` writing a JSON report."""
+    """Stands in for subprocess.run: `--version`, and `scan` printing a JSON report to
+    stdout, shaped like SkillSpector 2.14's (issues, analysis_completeness)."""
 
-    def __init__(self, recommendation="SAFE", code=None, report=None):
+    def __init__(self, recommendation="SAFE", code=None, report=None, complete=True):
         self.recommendation, self.code, self.report, self.calls = recommendation, code, report, []
+        self.complete = complete
 
     def __call__(self, cmd, **kw):
         import subprocess
         if "--version" in cmd:
-            return subprocess.CompletedProcess(cmd, 0, "skillspector 1.0.0\n", "")
+            return subprocess.CompletedProcess(cmd, 0, "SkillSpector v1.0.0\n", "")
         self.calls.append({"cmd": list(cmd), "env": kw.get("env") or {}})
-        out = cmd[cmd.index("--output") + 1]
         if self.code == 2:
-            return subprocess.CompletedProcess(cmd, 2, "", "yara: blocked by policy\n")
-        with open(out, "w", encoding="utf-8") as f:
-            f.write(self.report if self.report is not None else json.dumps({
-                "risk_assessment": {"score": 50, "severity": "MEDIUM", "recommendation": self.recommendation},
-                "findings": [{"severity": "HIGH", "title": "planted", "file": "SKILL.md"}]}))
+            return subprocess.CompletedProcess(cmd, 2, "", "Error: yara blocked by policy\n")
+        report = self.report if self.report is not None else json.dumps({
+            "risk_assessment": {"score": 50, "severity": "MEDIUM", "recommendation": self.recommendation},
+            "issues": [{"id": "PE3", "category": "Privilege Escalation", "pattern": "Credential Access",
+                        "severity": "HIGH", "finding": "planted",
+                        "location": {"file": "scripts/run.py", "start_line": 3}}],
+            "execution_successful": True,
+            "analysis_completeness": {"is_complete": self.complete,
+                                      "coverage_percent": 100.0 if self.complete else 40.0}})
         code = self.code if self.code is not None else (0 if self.recommendation == "SAFE" else 1)
-        return subprocess.CompletedProcess(cmd, code, "", "")
+        return subprocess.CompletedProcess(cmd, code, report, "")
 
 
 class Scanner(Installs):
@@ -523,6 +528,24 @@ class TestScanOnInstall(Scanner):
         self.assertEqual(rec["sha256"], self.ss.folder_digest(self.ss.read_folder(str(self.skills / "foo"))))
         self.assertEqual(self.manifest_json()["skill_search"]["installed"], {"foo": "acme/kit@foo"})
         self.assertEqual(len(fake.calls), 1)  # no provider set: no LLM offer
+
+    def test_findings_show_category_match_and_line(self):
+        self.scanner("CAUTION")
+        _, out, _ = self.install(terminal=True, answer="yes")
+        self.assertIn("[HIGH] Privilege Escalation: Credential Access — planted (scripts/run.py:3)", out)
+
+    def test_report_is_read_from_stdout_not_output_file(self):
+        fake = self.scanner("SAFE")  # SkillSpector 2.14 refuses --output on Windows
+        self.install(terminal=True, answer="yes")
+        self.assertNotIn("--output", fake.calls[0]["cmd"])
+        self.assertEqual(fake.calls[0]["cmd"][-2:], ["--format", "json"])
+
+    def test_safe_with_incomplete_analysis_is_a_warning(self):
+        self.scanner("SAFE", complete=False)
+        code, out, _ = self.install(terminal=True, answer="yes")
+        self.assertEqual(code, 0)
+        self.assertIn("analysis was incomplete (40.0% covered)", out)
+        self.assertEqual(self.scan_rec()["result"], "warn")
 
     def test_safe_passes(self):
         self.scanner("SAFE")

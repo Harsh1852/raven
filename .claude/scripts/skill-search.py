@@ -254,7 +254,9 @@ def write_temp(files):
 def show_scan(r):
     icon = {"pass": f"{G}✅", "warn": f"{Y}⚠️ ", "block": f"{R}❌", "fallback": f"{Y}⚠️ "}[r["verdict"]]
     score = f", score {r['score']}" if r.get("score") is not None else ""
-    print(f"  {icon} SkillSpector {r.get('version') or ''}: {r.get('recommendation') or r['reason']}{score}{N}")
+    label = r["reason"].replace("SkillSpector: ", "") if r["verdict"] in ("warn", "fallback") \
+        else (r.get("recommendation") or r["reason"])
+    print(f"  {icon} SkillSpector {r.get('version') or ''}: {label}{score}{N}")
     for line in r["findings"] + r["notes"]:
         print(f"      {line}")
 
@@ -309,7 +311,8 @@ def check(files, llm_flag=None, provider=None, model=None, folder=None):
         warns.append(f"❌ BLOCKED: SkillSpector says DO_NOT_INSTALL")
         blocked = True
     elif r["verdict"] == "warn":
-        warns.append(f"⚠️  WARN: SkillSpector says CAUTION")
+        warns.append("⚠️  WARN: " + ("SkillSpector says CAUTION" if r.get("recommendation") == "CAUTION"
+                                    else r["reason"]))
     return blocked, warns, r
 
 def stdin_is_terminal():

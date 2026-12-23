@@ -7,7 +7,7 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.0.0/)
 
 ## [Unreleased] — SkillSpector in /raven-search
 
-- `/raven-search --install` also runs NVIDIA SkillSpector (`scripts/guards/skill-scan.py`) on the downloaded folder, after Raven's own patterns. DO_NOT_INSTALL blocks, CAUTION warns, SAFE passes. The verdict comes from the JSON report; the exit code is only a cross-check.
+- `/raven-search --install` also runs NVIDIA SkillSpector (`scripts/guards/skill-scan.py`) on the downloaded folder, after Raven's own patterns. DO_NOT_INSTALL blocks, CAUTION warns, SAFE passes, and SAFE from an incomplete analysis warns. The verdict comes from the JSON report on stdout (SkillSpector 2.14 refuses `--output` on Windows); the exit code is only a cross-check. Checked live against SkillSpector 2.14.0.
 - If SkillSpector is missing, fails or writes a bad report, the install says so, writes `skill_scan_fallback` to `.raven/audit/`, and the patterns decide alone. With scanner `mode: required`, it blocks instead.
 - The LLM pass is off by default. It needs a provider and a model; SkillSpector's default provider and a provider's default model are never used, so Opus or Fable run only when typed. On CAUTION with both set, the pass is offered and only a real terminal can say yes. `--llm` / `--no-llm` apply to one run.
 - New manifest setting `skill_search.scanner` (`mode`, `llm`, `allowed_providers`, `provider`, `model`) sets the team minimum. Personal settings in `.raven/skillscan.json` (gitignored) may only be stricter.

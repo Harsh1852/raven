@@ -55,7 +55,8 @@ Then:
 ### SkillSpector check
 `scripts/guards/skill-scan.py` runs NVIDIA SkillSpector (Apache 2.0) on the downloaded folder:
 `skillspector scan <dir> --no-llm --format json`. Its `risk_assessment.recommendation` decides:
-DO_NOT_INSTALL blocks, CAUTION warns, SAFE passes. Raven's own patterns always run too.
+DO_NOT_INSTALL blocks, CAUTION warns, SAFE passes; SAFE from an incomplete analysis warns.
+Raven's own patterns always run too.
 
 Install it (Python 3.12 or 3.13): `uv tool install --python 3.13 skillspector`.
 If it is missing, fails or writes a bad report, the install says so, writes `skill_scan_fallback`

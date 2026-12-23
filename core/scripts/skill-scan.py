@@ -16,8 +16,10 @@
 #   fallback 3   SkillSpector missing, failed, timed out or wrote bad JSON:
 #                the caller runs Raven's own patterns instead. Never a pass.
 #
-# The verdict comes from risk_assessment.recommendation in the JSON report.
-# SkillSpector's exit code (0 ok / 1 risky / 2 failed) is only a cross-check.
+# The verdict comes from risk_assessment.recommendation in the JSON report,
+# read from stdout (SkillSpector 2.14 refuses --output on Windows). A SAFE
+# report whose analysis was incomplete counts as warn. SkillSpector's exit
+# code (0 safe / 1 risky / 2 failed) is only a cross-check.
 #
 # Where data goes:
 #   - The LLM pass is off unless asked for, and then only with a provider
@@ -34,7 +36,6 @@ import re
 import shutil
 import subprocess
 import sys
-import tempfile
 from datetime import datetime, timezone
 
 SCANNER = "skillspector"
@@ -108,8 +109,10 @@ def child_env(llm, provider, model):
 
 
 def summarize_findings(report):
-    """Short lines for the first few findings, whatever field names the report uses."""
-    found = report.get("findings")
+    """Short lines for the first few findings: SkillSpector 2.14 calls them issues."""
+    found = report.get("issues")
+    if not isinstance(found, list):
+        found = report.get("findings")
     if not isinstance(found, list):
         return []
     lines = []
@@ -117,11 +120,17 @@ def summarize_findings(report):
         if not isinstance(f, dict):
             lines.append(str(f)[:200]); continue
         sev = f.get("severity") or f.get("level") or ""
-        what = (f.get("title") or f.get("message") or f.get("description")
+        what = (f.get("pattern") or f.get("title") or f.get("message") or f.get("description")
                 or f.get("rule") or f.get("id") or "finding")
+        if f.get("category"):
+            what = f"{f['category']}: {what}"
+        matched = f.get("finding")
+        if isinstance(matched, str) and matched.strip():
+            what = f"{what} — {matched.strip()[:60]}"
         where = f.get("file") or f.get("path") or f.get("location") or ""
         if isinstance(where, dict):
-            where = where.get("file") or where.get("path") or ""
+            line_no = where.get("start_line")
+            where = (where.get("file") or where.get("path") or "") + (f":{line_no}" if line_no else "")
         line = f"[{sev}] {what}" if sev else str(what)
         lines.append((f"{line} ({where})" if where else line)[:200])
     if len(found) > MAX_FINDINGS:
@@ -158,34 +167,28 @@ def scan(path, llm=False, provider=None, model=None, timeout=TIMEOUT, announce=T
     if announce:
         print(f"SkillSpector {result['version'] or '(version unknown)'}: {result['destination']}")
 
-    work = tempfile.mkdtemp(prefix="raven-skillscan-")
-    out = os.path.join(work, "report.json")
-    cmd = [exe, "scan", os.path.abspath(path), "--format", "json", "--output", out]
+    cmd = [exe, "scan", os.path.abspath(path), "--format", "json"]
     if not llm:
         cmd.insert(3, "--no-llm")
     try:
-        try:
-            proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8",
-                                  errors="replace", timeout=timeout,
-                                  env=child_env(llm, provider, model))
-        except subprocess.TimeoutExpired:
-            return _fallback(result, f"SkillSpector took longer than {timeout}s", path)
-        except OSError as e:
-            # e.g. Windows WDAC blocking yara-python / ormsgpack
-            return _fallback(result, f"SkillSpector could not start: {e}", path)
+        proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8",
+                              errors="replace", timeout=timeout,
+                              env=child_env(llm, provider, model))
+    except subprocess.TimeoutExpired:
+        return _fallback(result, f"SkillSpector took longer than {timeout}s", path)
+    except OSError as e:
+        # e.g. Windows WDAC blocking yara-python / ormsgpack
+        return _fallback(result, f"SkillSpector could not start: {e}", path)
 
-        if proc.returncode == 2:
-            tail = (proc.stderr or proc.stdout or "").strip().splitlines()[-1:] or ["no output"]
-            return _fallback(result, f"SkillSpector failed (exit 2): {tail[0][:200]}", path)
-        try:
-            with open(out, encoding="utf-8-sig") as f:
-                report = json.load(f)
-            rec = report["risk_assessment"]["recommendation"]
-        except (OSError, ValueError, KeyError, TypeError) as e:
-            return _fallback(result, f"SkillSpector's JSON report could not be read: "
-                             f"{type(e).__name__}: {e}", path)
-    finally:
-        shutil.rmtree(work, ignore_errors=True)
+    if proc.returncode == 2:
+        err = " ".join((proc.stderr or proc.stdout or "no output").split())
+        return _fallback(result, f"SkillSpector failed (exit 2): {err[:200]}", path)
+    try:
+        report = json.loads((proc.stdout or "").lstrip("\ufeff"))
+        rec = report["risk_assessment"]["recommendation"]
+    except (ValueError, KeyError, TypeError) as e:
+        return _fallback(result, f"SkillSpector's JSON report could not be read: "
+                         f"{type(e).__name__}: {e}", path)
 
     verdict = RECOMMENDATION.get(str(rec).strip().upper())
     if verdict is None:
@@ -197,6 +200,13 @@ def scan(path, llm=False, provider=None, model=None, timeout=TIMEOUT, announce=T
                   reason=f"SkillSpector: {str(rec).strip().upper()}")
     # exit code is secondary: note a mismatch, keep the JSON's verdict
     expected = 0 if verdict == "pass" else 1
+    done = report.get("analysis_completeness")
+    incomplete = report.get("execution_successful") is False or (
+        isinstance(done, dict) and done.get("is_complete") is False)
+    if incomplete and verdict == "pass":
+        cov = done.get("coverage_percent") if isinstance(done, dict) else None
+        result.update(verdict="warn", reason="SkillSpector: SAFE, but its analysis was incomplete"
+                      + (f" ({cov}% covered)" if cov is not None else ""))
     if proc.returncode != expected:
         result["notes"].append(f"SkillSpector exited {proc.returncode} with "
                                f"{result['recommendation']}; the report's verdict is used")
