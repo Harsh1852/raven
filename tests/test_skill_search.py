@@ -79,6 +79,14 @@ class Base(unittest.TestCase):
             patcher = mock.patch.object(self.ss, name, value)
             patcher.start()
             self.addCleanup(patcher.stop)
+        # skill-scan.py reads .raven/skillscan.json and writes .raven/audit/ in the working folder,
+        # and finds SkillSpector on PATH: run in the temp folder, with no SkillSpector unless a test fakes one
+        cwd = os.getcwd()
+        os.chdir(self.tmp)
+        self.addCleanup(os.chdir, cwd)
+        patcher = mock.patch("shutil.which", return_value=None)
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
     def web(self, fake):
         patcher = mock.patch.object(self.ss, "gh_fetch", fake)
@@ -421,3 +429,257 @@ class TestSameName(Installs):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# ── SkillSpector (scripts/guards/skill-scan.py), with subprocess faked ──────────
+
+SCAN_COPIES = (ROOT / "scripts" / "guards" / "skill-scan.py", ROOT / "core" / "scripts" / "skill-scan.py")
+KIT_FILES = {"SKILL.md": b"---\nname: foo\n---\n# Foo\n", "scripts/run.py": b"print('hi')\n"}
+
+
+class FakeSkillSpector:
+    """Stands in for subprocess.run: `--version`, and `scan` writing a JSON report."""
+
+    def __init__(self, recommendation="SAFE", code=None, report=None):
+        self.recommendation, self.code, self.report, self.calls = recommendation, code, report, []
+
+    def __call__(self, cmd, **kw):
+        import subprocess
+        if "--version" in cmd:
+            return subprocess.CompletedProcess(cmd, 0, "skillspector 1.0.0\n", "")
+        self.calls.append({"cmd": list(cmd), "env": kw.get("env") or {}})
+        out = cmd[cmd.index("--output") + 1]
+        if self.code == 2:
+            return subprocess.CompletedProcess(cmd, 2, "", "yara: blocked by policy\n")
+        with open(out, "w", encoding="utf-8") as f:
+            f.write(self.report if self.report is not None else json.dumps({
+                "risk_assessment": {"score": 50, "severity": "MEDIUM", "recommendation": self.recommendation},
+                "findings": [{"severity": "HIGH", "title": "planted", "file": "SKILL.md"}]}))
+        code = self.code if self.code is not None else (0 if self.recommendation == "SAFE" else 1)
+        return subprocess.CompletedProcess(cmd, code, "", "")
+
+
+class Scanner(Installs):
+    def run_main(self, *args):
+        import re
+        code, out = super().run_main(*args)
+        return code, re.sub(r"\x1b\[[0-9;]*m", "", out)  # without colour codes
+
+    def scanner(self, recommendation="SAFE", **kw):
+        fake = FakeSkillSpector(recommendation, **kw)
+        for target, value in (("shutil.which", "/fake/skillspector"), ("subprocess.run", fake)):
+            patcher = mock.patch(target, return_value=value) if target == "shutil.which" else mock.patch(target, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        return fake
+
+    def team(self, **scanner):
+        self.manifest.write_text(json.dumps({"skill_search": {"scanner": scanner}}))
+
+    def personal(self, **values):
+        (self.tmp / ".raven").mkdir(exist_ok=True)
+        (self.tmp / ".raven" / "skillscan.json").write_text(json.dumps(values))
+
+    def scan_rec(self, name="foo"):
+        return self.manifest_json()["skill_search"]["scans"][name]
+
+    def audit_lines(self):
+        logs = list((self.tmp / ".raven" / "audit").glob("*.log"))
+        return [json.loads(l) for f in logs for l in f.read_text(encoding="utf-8").splitlines()]
+
+
+class TestScannerCopies(unittest.TestCase):
+    def test_copies_match(self):
+        a, b = (p.read_bytes().replace(b"\r\n", b"\n") for p in SCAN_COPIES)
+        self.assertEqual(a, b)
+
+    def test_link_in_claude_scripts_is_followed(self):
+        ss = _load()
+        mod = ss.load_skill_scan()
+        self.assertIsNotNone(mod)
+        self.assertTrue(hasattr(mod, "scan"))
+
+
+class TestScanOnInstall(Scanner):
+    def test_do_not_install_blocks_before_approval(self):
+        self.scanner("DO_NOT_INSTALL")
+        code, out, reply = self.install(terminal=True)
+        self.assertEqual(code, 1)
+        self.assertIn("SkillSpector says DO_NOT_INSTALL", out)
+        self.assertIn("BLOCKED", out)
+        reply.assert_not_called()
+        self.assertFalse((self.skills / "foo").exists())
+
+    def test_caution_warns_and_records(self):
+        fake = self.scanner("CAUTION")
+        code, out, _ = self.install(terminal=True, answer="yes")
+        self.assertEqual(code, 0)
+        self.assertIn("SkillSpector says CAUTION", out)
+        self.assertIn("planted", out)
+        rec = self.scan_rec()
+        self.assertEqual((rec["scanner"], rec["version"], rec["result"], rec["llm"]),
+                         ("skillspector", "1.0.0", "warn", None))
+        self.assertEqual(rec["sha256"], self.ss.folder_digest(KIT_FILES))
+        self.assertEqual(rec["sha256"], self.ss.folder_digest(self.ss.read_folder(str(self.skills / "foo"))))
+        self.assertEqual(self.manifest_json()["skill_search"]["installed"], {"foo": "acme/kit@foo"})
+        self.assertEqual(len(fake.calls), 1)  # no provider set: no LLM offer
+
+    def test_safe_passes(self):
+        self.scanner("SAFE")
+        code, _, _ = self.install(terminal=True, answer="yes")
+        self.assertEqual(code, 0)
+        self.assertEqual(self.scan_rec()["result"], "pass")
+
+    def test_default_is_no_llm_and_ignores_inherited_provider(self):
+        fake = self.scanner("SAFE")
+        with mock.patch.dict(os.environ, {"SKILLSPECTOR_PROVIDER": "openai", "SKILLSPECTOR_MODEL": "x"}):
+            self.install(terminal=True, answer="yes")
+        call = fake.calls[0]
+        self.assertIn("--no-llm", call["cmd"])
+        self.assertNotIn("SKILLSPECTOR_PROVIDER", call["env"])
+        self.assertNotIn("SKILLSPECTOR_MODEL", call["env"])
+
+    def test_personal_llm_on_uses_named_provider_and_model(self):
+        fake = self.scanner("SAFE")
+        self.personal(llm="on", provider="ollama", model="llama3.1")
+        code, out, _ = self.install(terminal=True, answer="yes")
+        self.assertEqual(code, 0)
+        call = fake.calls[0]
+        self.assertNotIn("--no-llm", call["cmd"])
+        self.assertEqual((call["env"]["SKILLSPECTOR_PROVIDER"], call["env"]["SKILLSPECTOR_MODEL"]),
+                         ("ollama", "llama3.1"))
+        self.assertIn("sent to provider 'ollama' (model: llama3.1)", out)
+        self.assertEqual(self.scan_rec()["llm"], {"provider": "ollama", "model": "llama3.1"})
+
+    def test_no_llm_flag_beats_team_required(self):
+        fake = self.scanner("SAFE")
+        self.team(llm="required", provider="ollama", model="m")
+        code, _, _ = self.install_args(True, "yes", "--no-llm")
+        self.assertEqual(code, 0)
+        self.assertIn("--no-llm", fake.calls[0]["cmd"])
+
+    def test_caution_offer_needs_a_terminal(self):
+        fake = self.scanner("CAUTION")
+        self.personal(provider="ollama", model="llama3.1")
+        code, out, _ = self.install(terminal=False)
+        self.assertEqual(code, 2)
+        self.assertIn("To add its LLM pass, run this in your own terminal with --llm", out)
+        self.assertEqual(len(fake.calls), 1)
+
+    def test_caution_offer_yes_runs_llm_pass(self):
+        fake = self.scanner("CAUTION")
+        self.personal(provider="ollama", model="llama3.1")
+        code, out, _ = self.install(terminal=True, answer="yes")
+        self.assertEqual(code, 0)
+        self.assertEqual(len(fake.calls), 2)
+        self.assertIn("--no-llm", fake.calls[0]["cmd"])
+        self.assertNotIn("--no-llm", fake.calls[1]["cmd"])
+        self.assertEqual(fake.calls[1]["env"]["SKILLSPECTOR_PROVIDER"], "ollama")
+
+    def test_missing_scanner_falls_back_to_patterns(self):
+        code, out, _ = self.install(terminal=True, answer="yes")  # Base: no SkillSpector on PATH
+        self.assertEqual(code, 0)
+        self.assertIn("SkillSpector did not run", out)
+        self.assertEqual((self.scan_rec()["scanner"], self.scan_rec()["result"]), ("raven-patterns", "patterns-only"))
+        self.assertEqual([e["event"] for e in self.audit_lines()], ["skill_scan_fallback"])
+
+    def test_required_mode_without_scanner_blocks(self):
+        self.team(mode="required")
+        code, out, reply = self.install(terminal=True)
+        self.assertEqual(code, 1)
+        self.assertIn("SkillSpector is required", out)
+        reply.assert_not_called()
+        self.assertFalse((self.skills / "foo").exists())
+
+    def test_team_required_llm_without_model_blocks(self):
+        self.scanner("SAFE")
+        self.team(llm="required", provider="anthropic")
+        code, out, _ = self.install(terminal=True)
+        self.assertEqual(code, 1)
+        self.assertIn("the team requires the LLM pass", out)
+
+    def test_bad_json_falls_back(self):
+        self.scanner("SAFE", report="{not json")
+        code, out, _ = self.install(terminal=True, answer="yes")
+        self.assertEqual(code, 0)
+        self.assertIn("JSON report could not be read", out)
+        self.assertEqual(self.scan_rec()["scanner"], "raven-patterns")
+
+    def test_exit_2_falls_back(self):
+        self.scanner("SAFE", code=2)
+        code, out, _ = self.install(terminal=True, answer="yes")
+        self.assertEqual(code, 0)
+        self.assertIn("SkillSpector failed (exit 2)", out)
+
+    def test_exit_code_disagreeing_with_report_keeps_report(self):
+        self.scanner("DO_NOT_INSTALL", code=0)
+        code, out, _ = self.install(terminal=True)
+        self.assertEqual(code, 1)
+        self.assertIn("the report's verdict is used", out)
+
+    def test_mode_off_is_patterns_only(self):
+        fake = self.scanner("DO_NOT_INSTALL")
+        self.personal(mode="off")
+        code, out, _ = self.install(terminal=True, answer="yes")
+        self.assertEqual(code, 0)
+        self.assertEqual(fake.calls, [])
+        self.assertIn("SkillSpector is off", out)
+
+    def install_args(self, terminal, answer, *extra):
+        reply = mock.Mock(return_value=answer)
+        with mock.patch.object(self.ss, "stdin_is_terminal", return_value=terminal), \
+                mock.patch("builtins.input", reply):
+            code, out = self.run_main("--install", "acme/kit@foo", *extra)
+        return code, out, reply
+
+
+class TestRescanAndList(Scanner):
+    def setUp(self):
+        super().setUp()
+        self.scanner("SAFE")
+        self.install(terminal=True, answer="yes")
+        (self.skills / "bar").mkdir()
+        (self.skills / "bar" / "SKILL.md").write_bytes(b"# bar\n")
+
+    def rescan(self, terminal, answer, *args):
+        reply = mock.Mock(return_value=answer)
+        with mock.patch.object(self.ss, "stdin_is_terminal", return_value=terminal), \
+                mock.patch("builtins.input", reply):
+            return self.run_main("--rescan", *args)
+
+    def test_list_shows_scan_state(self):
+        _, out = self.run_main("--list")
+        self.assertIn("✅ foo  scanned (skillspector, pass", out)
+        self.assertIn("? bar  never scanned (not installed by Raven)", out)
+        (self.skills / "foo" / "scripts" / "run.py").write_bytes(b"import os\n")
+        _, out = self.run_main("--list")
+        self.assertIn("⚠ foo  changed since scan", out)
+
+    def test_rescan_labels_and_saves_only_from_a_terminal(self):
+        (self.skills / "foo" / "SKILL.md").write_bytes(b"# changed\n")
+        before = self.manifest.read_bytes()
+        code, out = self.rescan(False, None, "--all")
+        self.assertEqual(code, 2)
+        self.assertIn("bar — not installed by Raven; never scanned", out)
+        self.assertIn("foo — installed by Raven from acme/kit@foo; CHANGED since its last scan", out)
+        self.assertEqual(self.manifest.read_bytes(), before)
+        code, out = self.rescan(True, "yes", "--all")
+        self.assertEqual(code, 0)
+        self.assertIn("Saved skill_search.scans for: bar, foo", out)
+        _, out = self.run_main("--list")
+        self.assertIn("✅ foo  scanned", out)
+        self.assertIn("✅ bar  scanned", out)
+
+    def test_rescan_block_keeps_folder_and_exits_1(self):
+        self.scanner("DO_NOT_INSTALL")
+        code, out = self.rescan(True, "no", "bar")
+        self.assertEqual(code, 1)
+        self.assertIn("bar fails the check", out)
+        self.assertTrue((self.skills / "bar" / "SKILL.md").exists())
+
+    def test_rescan_refuses_bad_names(self):
+        for name in ("../x", "nope", ""):
+            with self.subTest(name=name):
+                code, out = self.rescan(True, "yes", name) if name else self.rescan(True, "yes")
+                self.assertEqual(code, 1)
+                self.assertIn("No skill folder", out)
