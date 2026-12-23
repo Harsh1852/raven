@@ -355,7 +355,7 @@ class TestCardIntegration(DecisionBase):
         text = self.card_text()
         self.assertIn("schema: 1", text)
         self.assertIn(f"- D5 · {TODAY} · E · replaces D2", text)
-        # Stage D: a character budget decides, not "3". All four live ones fit,
+        # H0: everything fits, so all four live ones are shown in full,
         # newest first (same day -> higher id first); the replaced D2 is hidden.
         order = [text.index(f"- D{n} · ") for n in (5, 4, 3, 1)]
         self.assertEqual(order, sorted(order))
@@ -365,7 +365,93 @@ class TestCardIntegration(DecisionBase):
         self.assertNotIn("replaced by", text)
         self.assertNotIn("superseded", text)
         self.assertIn("Do not read ~/RavenVault or knowledge-graph.json unless asked.", text)
-        self.assertIn("scripts/memory/memory-search.py", text)
+        self.assertIn('decision.py show D<n> (or memory-search.py "<words>")', text)
+        self.assertIn(f'"{vc._card_scripts_dir()}/<script>"', text)
+        self.assertIn("4 live, all in full", text)
+
+
+class TestShow(DecisionBase):
+    """H0: `show` prints full hub lines, read-only and masked."""
+
+    def seed(self):
+        self.seed_template_hub()
+        for t in ("first choice", "second choice", "third choice"):
+            self.d("add", t)                      # D1..D3
+        self.d("supersede", "D1", "replacement")  # D4 replaces D1
+
+    def test_show_one_and_several_ids_in_the_order_asked(self):
+        self.seed()
+        before = self.hub.read_bytes()
+        rc, out, err = self.d("show", "D3", "D4")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(out.splitlines(), [
+            f"- D3 · {TODAY} · third choice",
+            f"- D4 · {TODAY} · replacement · replaces D1",
+        ])
+        self.assertEqual(self.hub.read_bytes(), before)  # read-only
+
+    def test_show_works_for_a_replaced_id(self):
+        self.seed()
+        rc, out, _ = self.d("show", "d1")
+        self.assertEqual(rc, 0)
+        self.assertEqual(out.strip(), f"- ~~D1 · {TODAY} · first choice~~ · replaced by D4")
+
+    def test_show_all_prints_every_line_with_hand_typed_ones(self):
+        self.seed()
+        self.hub.write_text(self.hub.read_text().replace(
+            "## Key decisions\n", "## Key decisions\n- hand typed rule\n"))
+        rc, out, _ = self.d("show", "--all")
+        self.assertEqual(rc, 0)
+        lines = out.splitlines()
+        self.assertEqual(len(lines), 5)
+        self.assertIn("- hand typed rule", lines)
+        self.assertIn(f"- ~~D1 · {TODAY} · first choice~~ · replaced by D4", lines)
+
+    def test_show_masks_secrets(self):
+        self.hub.write_text("## Key decisions\n- D1 · 2026-01-01 · use AKIAABCDEFGHIJKLMNOP for uploads\n")
+        rc, out, _ = self.d("show", "D1")
+        self.assertEqual(rc, 0)
+        self.assertNotIn("AKIAABCDEFGHIJKLMNOP", out)
+        self.assertIn("[REDACTED", out)
+
+    def test_show_without_redactor_prints_nothing(self):
+        self.seed()
+        with mock.patch.object(vc, "_load_redactor", return_value=None):
+            rc, out, err = self.d("show", "D2")
+        self.assertEqual(rc, 1)
+        self.assertEqual(out, "")
+        self.assertIn("redaction unavailable", err)
+
+    def test_unknown_id_exits_2_and_still_prints_the_known_ones(self):
+        self.seed()
+        rc, out, err = self.d("show", "D2", "D99")
+        self.assertEqual(rc, 2)
+        self.assertIn("D2 · ", out)
+        self.assertIn("D99", err)
+
+    def test_bad_input_exits_2(self):
+        self.seed()
+        for argv in (("show",), ("show", "P1"), ("show", "D1", "--all")):
+            rc, _, _ = self.d(*argv)
+            self.assertEqual(rc, 2, argv)
+
+    def test_no_hub_exits_2(self):
+        rc, _, err = self.d("show", "D1")
+        self.assertEqual(rc, 2)
+        self.assertIn("no hub", err)
+
+    def test_older_decisions_heading(self):
+        self.hub.write_text("## Decisions\n- D2 · 2026-01-02 · newer\n- D1 · 2026-01-01 · older\n")
+        rc, out, _ = self.d("show", "D1")
+        self.assertEqual((rc, out.strip()), (0, "- D1 · 2026-01-01 · older"))
+
+    def test_card_points_at_show_for_shortened_decisions(self):
+        self.seed_template_hub()
+        long = "keep " + "the audit trail for every export " * 3
+        for i in range(60):
+            self.d("add", f"{long.strip()} {i}"[:300])
+        card = vc.write_memory_card(self.root).read_text(encoding="utf-8")
+        self.assertIn("(full text: decision.py show D<n>)", card)
 
 
 if __name__ == "__main__":

@@ -6,6 +6,7 @@ Rule-based: no model call, no network. Run it only when the user asks.
   decision.py add "chose X because Y" [--src COMMIT] [--project P] [--dry-run]
   decision.py supersede D1 "chose Z because W" [--src COMMIT] [--project P] [--dry-run]
   decision.py export [--project P | --all-projects] [--dry-run]
+  decision.py show D3 [D1 ...] | --all [--project P]   (read-only)
 
 Each decision is one line under "## Key decisions" in
 ~/RavenVault/projects/<project>.md, newest first:
@@ -23,6 +24,9 @@ is also written as a note, ~/RavenVault/decisions/<project>-D<n>.md, which
 the vault graph shows as a decision node. `export` rewrites those notes from
 the hub (use it to backfill, or after editing hub lines by hand). Notes whose
 hub line is gone are reported and left alone, never deleted.
+
+`show` prints full hub lines (replaced ones too), secrets masked, and writes
+nothing: the memory card shortens long decisions and lists older ones by id.
 
 Exit codes: 0 ok, 1 write failed (nothing changed), 2 bad input. If the hub
 line was written but a note was not, the exit code is 0 and stderr says to
@@ -602,6 +606,65 @@ def _export(args, root: pathlib.Path, out, err) -> int:
     return 1 if failed else 0
 
 
+_SHOW_HEADING_RE = re.compile(r"^##[ \t]+(Key decisions|Decisions)[ \t]*$", re.M | re.I)
+
+
+def section_lines(hub_text: str) -> list[str]:
+    """Every bullet under '## Key decisions' (else '## Decisions'), as written."""
+    found = {m.group(1).lower(): m for m in _SHOW_HEADING_RE.finditer(hub_text or "")}
+    m = found.get("key decisions") or found.get("decisions")
+    if m is None:
+        return []
+    nxt = _NEXT_HEADING_RE.search(hub_text, m.end())
+    body = hub_text[m.end(): nxt.start() if nxt else len(hub_text)]
+    return [ln.strip() for ln in body.split("\n") if ln.strip().startswith("- ")]
+
+
+def _show(args, root: pathlib.Path, out, err) -> int:
+    """Read-only: print full decision lines from the hub, masked."""
+    if bool(args.all) == bool(args.ids):
+        print("decision: show needs D<n> ids or --all (not both)", file=err)
+        return 2
+    try:
+        wanted = [parse_id(x) for x in args.ids]
+    except DecisionError as exc:
+        print(f"decision: {exc}", file=err)
+        return 2
+    project = args.project or vc.manifest_project_name(root)
+    hub = vc.PROJECTS / f"{project}.md"
+    if not hub.is_file():
+        print(f"decision: no hub at {hub}", file=err)
+        return 2
+    try:
+        lines = section_lines(_read_hub(hub))
+    except OSError as exc:
+        print(f"decision: cannot read the hub ({exc})", file=err)
+        return 1
+    if args.all:
+        picked = lines
+    else:
+        by_id: dict[int, str] = {}
+        for ln in lines:
+            m = _ID_RE.match(ln)
+            if m:
+                by_id.setdefault(int(m.group(2)), ln)
+        picked = [by_id[i] for i in wanted if i in by_id]
+        missing = [f"D{i}" for i in wanted if i not in by_id]
+    masked = vc.redact_text_checked("\n".join(picked))
+    if masked is None:
+        print("decision: secret redaction unavailable; nothing printed", file=err)
+        return 1
+    text = masked[0]
+    if text:
+        print(text, file=out)
+    elif args.all:
+        print("(no decisions in the hub)", file=out)
+    if not args.all and missing:
+        print(f"decision: unknown id(s) in {hub.name}: {', '.join(missing)}", file=err)
+        return 2
+    return 0
+
+
 def commit_hub(
     project: str, hub: pathlib.Path, new_text: str, encoding: str, newline: str,
     lines: list[str], *, out, err, verb: str = "decision recorded in",
@@ -685,11 +748,17 @@ def run(
     p.add_argument("--project", help="hub name (default: from .raven/manifest.json or git)")
     p.add_argument("--all-projects", action="store_true", help="every hub in projects/")
     p.add_argument("--dry-run", action="store_true", help="list the notes that would change, write nothing")
+    p = sub.add_parser("show", help="print full decision lines from the hub (read-only, masked)")
+    p.add_argument("ids", nargs="*", help="decision ids, e.g. D3 D7")
+    p.add_argument("--all", action="store_true", help="every line in the decisions section")
+    p.add_argument("--project", help="hub name (default: from .raven/manifest.json or git)")
     args = ap.parse_args(argv)
 
     root = pathlib.Path(root or os.environ.get("CLAUDE_PROJECT_DIR") or ".").resolve()
     if args.cmd == "export":
         return _export(args, root, out, err)
+    if args.cmd == "show":
+        return _show(args, root, out, err)
     project = args.project or vc.manifest_project_name(root)
     date = today or datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d")
     hub = vc.PROJECTS / f"{project}.md"

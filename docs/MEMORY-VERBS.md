@@ -12,6 +12,7 @@ A small, stable list of things the agent can do with project memory. A verb mark
 | propose | built | `python3 scripts/memory/decision.py propose "<text>" [--asked] [--via agent\|words]` (the agent, when it hears a decision) |
 | expire | built | `python3 scripts/memory/decision.py expire [--days N]` (the capture also does this every turn) |
 | export | built | `python3 scripts/memory/decision.py export [--project P \| --all-projects] [--dry-run]` |
+| show | built | `python3 scripts/memory/decision.py show D<n> [D<m> …] \| --all [--project P]` (read-only: full hub lines, replaced ones too, secrets masked; exit 2 for an unknown id) |
 | delta | planned, not built, not yet defined | |
 
 ## Rules
@@ -117,9 +118,38 @@ The phrase rules read only your prompts not read before (per session, `.raven/me
 
 ## What the card shows
 
-`.raven/memory/CARD.md` lists live decisions newest first (by date, then id; hand-typed lines without an id come last, in file order) and open questions in file order (answered `[x]` ones are hidden). The lists are filled in that order until a character budget is used up: the whole card stays under about 2000 characters, 60% of the room goes to decisions, each item is cut at 240 characters (`…`), and at most 8 items per list are shown. If anything is left out, the list ends with `- (+N more not shown)`. The top item of each list is always shown. The limits are constants in `scripts/memory/vault_common.py` (`CARD_MAX_CHARS`, `CARD_DECISION_SHARE`, `CARD_ITEM_MAX_CHARS`, `CARD_MAX_ITEMS`).
+`.raven/memory/CARD.md` is read at session start and after compaction. Every live decision is on it in some form; nothing is left out without saying which.
 
-The card is rebuilt at the next Stop, not at once. `CARD_SCHEMA` is still 1.
+**Reading.** The whole `## Key decisions` section is read (or the older `## Decisions`), up to 1,000 bullets. Replaced (struck) lines and placeholders like `(none yet)` are dropped, then decisions are ranked newest first (by date, then id; hand-typed lines without `D<n> · <date>` come last, in file order). Open questions keep file order; answered `[x]` ones are hidden.
+
+**Budgets** are in *estimated* tokens: about 1 per 4 ASCII characters and 1 per other character, so a hub in Chinese, Japanese or Korean gets about the same card size as one in English. It is an estimate, not a tokenizer (it can be off by about 20% on code-heavy text). Decisions get 1,000 and open questions 375. Room one list does not use goes to the other, so a project with no open questions gives all of it to decisions.
+
+**Tiers**, filled in rank order:
+
+1. **Full lines.** If every live decision fits in full, all are shown in full and nothing else happens. A single line is never cut below about 250 tokens; a longer one ends `… (decision.py show D<n>)`.
+2. **Short lines.** When not everything fits, full lines (newest first) stop at 75% of the budget, or earlier so that every remaining decision (up to 100) can still get a hint. The next decisions get one line each, cut to about 25 tokens (`…`), while the hints keep their room.
+3. **Hints.** The rest are listed by id with a few words from the start of each decision, filler words dropped: `- also live: D7 Cancelled orders kept 90 days · D4 Prices stored integer cents · …` (8 per line). A bare id gave the agent no reason to look a decision up, so in trial runs it missed live decisions; the hint says what each one is about. At most 100 decisions are listed this way, then `- and N older (decision.py show --all)`. Hints count toward the budget. Every decision that is not in full or shortened gets one: hints shrink from about 8 tokens to 4 before any decision is left with only `- also live, id only: D2, D1`, which is a last resort (in trial runs the agent looked up hinted decisions, but never a bare id; a 40% cap on hints was tried and dropped for that reason). Hand-typed lines have no id, so they are never listed this way: if they don't fit as short lines they are counted, `- +N hand-typed decisions without ids (in the hub; search with memory-search.py)`.
+
+The first line of each list says what happened: `33 live: 2 in full, 31 as hints (full text: decision.py show D<n>)`, or `5 live, all in full` (other parts: `N shortened`, `N by id`, `N older not listed`, `N hand-typed not shown`). Questions use the same tiers without ids and end with `- (+N more open questions in the hub; search with memory-search.py)`. An empty list is `- (none)`. The newest decision and the first question are always in full, even if a very small budget is set.
+
+**Settings** (`.raven/decisions.json`): `card_decisions_tokens` (default `1000`) and `card_questions_tokens` (default `375`). `0` means no limit. A missing, negative or non-number value uses the default.
+
+**Older synced copies.** The card mentions `show` only when the `decision.py` next to the script that writes the card has it. Otherwise the hints point at the hub and `memory-search.py`.
+
+Every list line, hints included, counts toward the budget; only the newest decision may go over it, because it is always in full. Up to 3 unconfirmed proposals are shown (each cut at 240 characters). Before anything is written, the full, unclipped text of every listed item (so also the text hints are cut from) is checked for secrets, and the finished card is checked again; a match keeps the old card. The write is atomic. The card is rebuilt at the next Stop, not at once. `CARD_SCHEMA` is still 1.
+
+### The card's agent rules, in full
+
+The card keeps one short line per rule. This is what each line means:
+
+- **Schema and staleness.** If `schema` is not 1, say `MEMORY: INVALID` and do not invent memory. If `written_at` is older than `stale_after_hours`, the card is `STALE`: do not treat it as current.
+- **Vault.** Do not read `~/RavenVault` or `knowledge-graph.json` unless the user asks. Decisions live in the project hub and are read with `decision.py show` or `memory-search.py`; `.raven/decisions.json` holds only settings (in trial runs the agent took it for the decision store).
+- **Look decisions up before acting.** Before answering about, or changing code in, an area the full lines don't cover, check the short and also-live lines and run `decision.py show D<n>` (or `memory-search.py "<words>"`, read-only) for any that may apply. When `show` is missing (an older synced `decision.py`), the card names `memory-search.py` instead.
+- **Where the scripts are.** The card names the folder once: `- Run each script named on this card as python3 "<abs>/scripts/memory/<script>" (not ./scripts).` The folder is the one holding the `vault_common.py` that writes the card (forward slashes, quoted), so the `decision.py` and `memory-search.py` it names match it. The other rule lines use the bare names (`decision.py show D<n>`). The card is rebuilt every turn, so the path follows plugin updates, and it works in a plugin-only project with no `scripts/` folder (`CLAUDE_PLUGIN_ROOT` is set only inside hooks, not in the agent's shell). The interpreter is `python3`, as in `hooks/hooks.json`.
+- **Decisions** (default, `auto` not `off`). When the user states or agrees to a decision in any wording, including picking an option the agent offered, the agent runs `decision.py propose "<the decision as one plain sentence>" --asked` and asks in the same reply: *Record as decision / Change wording / Drop it*. On a yes: `confirm P<n>` (with `--text "<words>"` for changed wording). On a no: `reject P<n>`. If the decision conflicts with a live decision on the card, the agent says which one and offers *Record, replacing D<n>* (`confirm P<n> --supersedes D<n>`). What counts: how the product or code should be, lasting rules. What does not: one-off actions (commit, push, run tests) and questions. The agent never records a decision without the user's yes; `add` and `supersede` are only for when the user asks directly.
+- **Decisions with `auto: off`.** Record a decision only if the user asks, or after listing it and the user says yes; never silently (`decision.py add "<text>"` or `supersede D<n> "<text>"`).
+- **Unconfirmed decisions** (shown only when there are some). They are not settled: do not act on them. Each is asked about once (at the end of the turn it was spotted); if the user leaves it, it is not asked again.
+- **`show --all`** prints every line of the decisions section, for the `and N older` ones.
 
 ## Safety
 
@@ -164,4 +194,4 @@ The vault graph (`scripts/dashboard/graph.py`, shown on the dashboard) is built 
 
 `decision.py` and `memory-search.py` live in `scripts/memory/`. `raven-sync` copies them to registered projects (they are in `sync-manifest.json`), and the plugin zip carries all of `scripts/memory/`. They are not in the `raven-core` stub mirrors.
 
-A project that has only the plugin, with no `scripts/` folder of its own, finds them under `${CLAUDE_PLUGIN_ROOT}/scripts/memory/`. The card's rule lines and the PreCompact note give both paths. Not verified: that `CLAUDE_PLUGIN_ROOT` is set in the shell Claude runs ordinary commands in. Hooks get it; `CLAUDE.md` already relies on it for `raven-first.py`.
+A project that has only the plugin, with no `scripts/` folder of its own, finds them under `${CLAUDE_PLUGIN_ROOT}/scripts/memory/`. The memory card names the absolute folder instead (see "The card's agent rules, in full"); the PreCompact note still gives both forms. In trial runs `CLAUDE_PLUGIN_ROOT` was set only inside hooks, not in the shell Claude runs ordinary commands in.

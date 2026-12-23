@@ -393,8 +393,10 @@ class TestCardRule(unittest.TestCase):
                 vc.write_memory_card(root)
             text = (root / ".raven" / "memory" / "CARD.md").read_text(encoding="utf-8")
         self.assertIn("Do not read ~/RavenVault or knowledge-graph.json unless asked.", text)
-        self.assertIn('python3 scripts/memory/memory-search.py "<words>"', text)
-        self.assertIn("read-only", text)
+        # H0: the card says once where its scripts are; "read-only" and the rest of
+        # the detail moved to docs/MEMORY-VERBS.md.
+        self.assertIn('memory-search.py "<words>"', text)
+        self.assertIn(f'"{vc._card_scripts_dir()}/<script>"', text)
         self.assertIn("schema: 1", text)
 
 

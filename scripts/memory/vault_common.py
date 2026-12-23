@@ -531,16 +531,23 @@ CARD_SCHEMA = 1
 CARD_STALE_AFTER_HOURS = 24
 CARD_RELPATH = pathlib.Path(".raven") / "memory" / "CARD.md"
 _NONE_MARKERS = ("(none yet)", "(none)", "n/a")
-DECISION_READ_LIMIT = 40
-QUESTION_READ_LIMIT = 40
-# Card size: rank, then fill a character budget (not a fixed item count).
-CARD_MAX_CHARS = 2000          # whole card file, normal case
-CARD_DECISION_SHARE = 0.6      # of the room left after the fixed parts
-CARD_ITEM_MAX_CHARS = 240      # one pasted paragraph must not eat the budget
-CARD_MAX_ITEMS = 8             # per section, sanity ceiling
-CARD_MIN_LIST_ROOM = 240       # floor when the fixed parts alone reach the cap
+# Stage H0: the card carries every live decision, in full, shortened or by id.
+# Budgets are ESTIMATED tokens (card_tokens): about 1 per 4 ASCII characters and
+# 1 per other character, so a CJK hub gets about the same card size as English.
+SECTION_READ_CEILING = 1000    # bullets read per section (safety ceiling only)
+DECISION_READ_LIMIT = SECTION_READ_CEILING
+QUESTION_READ_LIMIT = SECTION_READ_CEILING
+CARD_DECISIONS_TOKENS = 1000   # .raven/decisions.json card_decisions_tokens (0 = no limit)
+CARD_QUESTIONS_TOKENS = 375    # .raven/decisions.json card_questions_tokens (0 = no limit)
+CARD_FULL_SHARE = 0.75         # full lines stop at this share of the list budget
+CARD_FULL_LINE_TOKENS = 250    # one full line is never cut below this
+CARD_SHORT_LINE_TOKENS = 25    # a shortened line
+CARD_ID_LINE_MAX = 100         # decisions listed by id (with a hint, else bare), then "and N older"
+CARD_HINT_TOKENS = 8           # the few words after an id: what the decision is about
+CARD_HINT_MIN_TOKENS = 4       # hints shrink down to this so every listed decision gets one
+CARD_HINTS_PER_LINE = 8        # hint entries per "also live" line
 CARD_PROPOSALS_SHOWN = 3       # unconfirmed decisions on the card, newest first
-_MORE_RESERVE = len("- (+99 more not shown)\n")
+CARD_PROPOSAL_MAX_CHARS = 240  # one pasted paragraph must not eat the card
 
 
 def manifest_project_name(cwd: Optional[pathlib.Path] = None) -> str:
@@ -602,42 +609,302 @@ def _rank_questions(items: list[str]) -> list[str]:
     return [i for i in items if not re.match(r"^\[[xX]\]", i.strip())]
 
 
-def _clip(item: str, limit: int = CARD_ITEM_MAX_CHARS) -> str:
+def _clip(item: str, limit: int = CARD_PROPOSAL_MAX_CHARS) -> str:
     if len(item) <= limit:
         return item
     return item[: max(1, limit - 1)].rstrip() + "…"
 
 
-def _fit_to_budget(items: list[str], budget: int) -> tuple[list[str], int]:
-    """Take ranked items in order while they fit `budget` characters.
+def _char_quarters(c: str) -> int:
+    return 1 if ord(c) < 128 else 4
 
-    Returns (shown, omitted_count). Items are clipped first. The top item is
-    always shown (clipped harder if it alone exceeds the budget). When anything
-    is left out, room is reserved for the '(+N more not shown)' line.
-    """
-    clipped = [_clip(i) for i in items]
-    cost = lambda s: len(s) + 3  # "- " + text + "\n"  # noqa: E731
-    head = clipped[:CARD_MAX_ITEMS]
-    if len(head) == len(clipped) and sum(cost(s) for s in head) <= budget:
-        return head, 0
-    avail = budget - _MORE_RESERVE
-    shown: list[str] = []
-    used = 0
-    for s in head:
-        if shown and used + cost(s) > avail:
+
+def card_tokens(text: str) -> int:
+    """Estimated tokens: about 1 per 4 ASCII characters, 1 per other character.
+    Not a tokenizer; it keeps the card about the same size in any language."""
+    return (sum(_char_quarters(c) for c in text) + 3) // 4
+
+
+def _clip_tokens(text: str, max_tokens: int, suffix: str = "…") -> str:
+    """Cut text so it (with suffix) is about max_tokens. Unchanged if it fits."""
+    if card_tokens(text) <= max_tokens:
+        return text
+    room = max_tokens * 4 - sum(_char_quarters(c) for c in suffix)
+    used, cut = 0, 0
+    for i, c in enumerate(text):
+        w = _char_quarters(c)
+        if used + w > room:
             break
-        if not shown and cost(s) > avail:
-            s = _clip(s, max(20, avail - 3))
-        shown.append(s)
-        used += cost(s)
-    return shown, len(clipped) - len(shown)
+        used += w
+        cut = i + 1
+    return text[:cut].rstrip() + suffix
 
 
-def _list_lines(shown: list[str], omitted: int) -> str:
-    lines = [f"- {s}" for s in shown]
-    if omitted:
-        lines.append(f"- (+{omitted} more not shown)")
-    return "\n".join(lines) or "- (none)"
+def _line_tokens(line: str) -> int:
+    return card_tokens(line + "\n")
+
+
+def _decision_show_supported() -> bool:
+    """True when the decision.py next to this file has the `show` verb. A synced
+    project can carry an older decision.py; the card must not point at a missing verb."""
+    try:
+        text = (pathlib.Path(__file__).resolve().parent / "decision.py").read_text(encoding="utf-8")
+    except OSError:
+        return False
+    return 'add_parser("show"' in text
+
+
+CARD_PYTHON = "python3"  # what hooks/hooks.json runs every hook with
+
+
+def _card_scripts_dir() -> str:
+    """The folder of this file (absolute, forward slashes): where the decision.py and
+    memory-search.py that match this card writer are. The card is rebuilt every turn,
+    so the path follows plugin updates and works in projects without scripts/."""
+    return pathlib.Path(__file__).resolve().parent.as_posix()
+
+
+def _card_budgets(root: pathlib.Path) -> tuple[int, int]:
+    """(decision tokens, question tokens) from .raven/decisions.json; 0 = no limit.
+    A missing, negative or non-integer value falls back to the default."""
+    try:
+        cfg = json.loads((root / ".raven" / "decisions.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        cfg = {}
+    if not isinstance(cfg, dict):
+        cfg = {}
+
+    def pick(key: str, default: int) -> int:
+        v = cfg.get(key, default)
+        if isinstance(v, bool) or not isinstance(v, int) or v < 0:
+            return default
+        return v
+
+    return (pick("card_decisions_tokens", CARD_DECISIONS_TOKENS),
+            pick("card_questions_tokens", CARD_QUESTIONS_TOKENS))
+
+
+_HINT_FILLER = frozenset(
+    "a an the is are was were be been being to of for we our us it its that this these those "
+    "will shall do does there as by with in on at from into".split()
+)
+
+
+def _decision_hint(item: str, max_tokens: int = None) -> str:
+    """A few words from the start of a decision's text, filler dropped: the
+    'what is this about' for a decision listed by id. At most max_tokens."""
+    max_tokens = max_tokens or CARD_HINT_TOKENS
+    m = _DECISION_HEAD_RE.match(item)
+    body = item[m.end():] if m else item
+    body = body.lstrip(" ·").split(" · ")[0]
+    words = body.split()
+    kept = [w for w in words if w.strip(".,;:!?()\"'").lower() not in _HINT_FILLER] or words
+    out = ""
+    for w in kept:
+        cand = f"{out} {w}".strip()
+        if card_tokens(cand) > max_tokens:
+            break
+        out = cand
+    if not out and kept:
+        out = _clip_tokens(kept[0], max_tokens, "")
+    return out.rstrip(".,;:")
+
+
+class CardList:
+    """One card list (decisions or questions) split into tiers, in rank order:
+    full, short, hint (id + a few words), bare id, then counted only. Every item
+    is in exactly one tier. Only decisions with a D<n> id get hints or ids;
+    ranking puts hand-typed lines last, so the id items are a prefix."""
+
+    def __init__(self, kind: str, items: list[str], show_ok: bool,
+                 dec: str = "decision.py", search: str = "memory-search.py"):
+        self.kind = kind            # "decision" or "question"
+        self.items = items
+        self.show_ok = show_ok
+        self.dec, self.search = dec, search  # commands (absolute on the card)
+        self.ids = [self._id(i) for i in items]
+        self.full_text = [self._full(i, d) for i, d in zip(items, self.ids)]
+        self.full: list[str] = []
+        self.short: list[str] = []
+        self.hinted: list[str] = []  # "D<n> <hint>"
+        self.bare: list[str] = []    # "D<n>"
+        self.older = 0               # id decisions past the cap or the budget (count only)
+        self.counted = 0             # hand-typed decisions / questions not shown
+        self.all_full = True
+
+    def _id(self, item: str) -> Optional[str]:
+        if self.kind != "decision":
+            return None
+        m = _DECISION_HEAD_RE.match(item)
+        return f"D{m.group(1)}" if m else None
+
+    def _full(self, item: str, did: Optional[str]) -> str:
+        suffix = f" … (decision.py show {did})" if did and self.show_ok else "…"
+        return _clip_tokens(item, CARD_FULL_LINE_TOKENS, suffix)
+
+    # ── text ──
+    def count_line(self, a: int, b: int, h: int, x: int, o: int, c: int) -> str:
+        n = len(self.items)
+        noun = "live" if self.kind == "decision" else "open"
+        if b == h == x == o == c == 0:
+            return f"{n} {noun}, all in full"
+        parts = [f"{a} in full"]
+        if b:
+            parts.append(f"{b} shortened")
+        if h:
+            parts.append(f"{h} as hints")
+        if x:
+            parts.append(f"{x} by id")
+        if o:
+            parts.append(f"{o} older not listed")
+        if c:
+            parts.append(f"{c} hand-typed not shown" if self.kind == "decision" else f"{c} not shown")
+        hint = ""
+        if self.kind == "decision" and (b or h or x or o):
+            hint = (" (full text: decision.py show D<n>)" if self.show_ok
+                    else ' (full text: in the hub; memory-search.py "<words>")')
+        return f"{n} {noun}: " + ", ".join(parts) + hint
+
+    def tail_line(self, c: int) -> str:
+        if self.kind == "decision":
+            return (f"- +{c} hand-typed decisions without ids "
+                    f"(in the hub; search with {self.search} \"<words>\")")
+        return f"- (+{c} more open questions in the hub; search with {self.search} \"<words>\")"
+
+    def older_line(self, o: int) -> str:
+        return f"- and {o} older" + (f" ({self.dec} show --all)" if self.show_ok else " (in the hub)")
+
+    def hint_lines(self) -> list[str]:
+        out = []
+        for i in range(0, len(self.hinted), CARD_HINTS_PER_LINE):
+            out.append("- also live: " + " · ".join(self.hinted[i:i + CARD_HINTS_PER_LINE]))
+        if self.bare:
+            out.append("- also live, id only: " + ", ".join(self.bare))
+        return out
+
+    # ── sizing ──
+    def full_cost(self) -> int:
+        """Tokens this list needs to show everything in full (0 when empty)."""
+        if not self.items:
+            return 0
+        n = len(self.items)
+        return (_line_tokens(self.count_line(n, 0, 0, 0, 0, 0))
+                + sum(_line_tokens(f"- {t}") for t in self.full_text))
+
+    def fill(self, budget: int) -> "CardList":
+        """Split into tiers for `budget` estimated tokens (0 = no limit). Every line
+        of the list fits the budget, except that the top item is always in full.
+        Order: full lines (newest first, up to CARD_FULL_SHARE, and only while every
+        remaining decision up to the cap can still get a hint), short lines, hints
+        (shrinking from CARD_HINT_TOKENS to CARD_HINT_MIN_TOKENS before any decision
+        gets a bare id), bare ids as a last resort, then 'and N older'."""
+        n = len(self.items)
+        if budget == 0 or self.full_cost() <= budget:
+            self.full = list(self.full_text)
+            return self
+        self.all_full = False
+        m = sum(1 for d in self.ids if d)            # id items: positions 0..m-1
+        has_hand = m < n
+        base = _line_tokens(self.count_line(n, n, n, n, n, n if has_hand else 0))
+        if self.kind == "question" or has_hand:
+            base += _line_tokens(self.tail_line(n))
+        plan = self._best(budget - base, m)
+        # Reserve the 'id only' and 'and N older' lines only when the split needs them.
+        extra = 0
+        if plan["bare"]:
+            extra += _line_tokens("- also live, id only: ")
+        if plan["older"]:
+            extra += _line_tokens(self.older_line(n))
+        if extra:
+            plan = self._best(budget - base - extra, m)
+        self.full, self.short = plan["full"], plan["short"]
+        self.hinted, self.bare, self.older = plan["hinted"], plan["bare"], plan["older"]
+        self.counted = n - max(m, plan["p"])
+        return self
+
+    def _best(self, avail_tokens: int, m: int) -> dict:
+        """Longest hints with which every listed decision (up to the cap) gets one;
+        if none fits, the split that hints the most decisions."""
+        complete = max(0, m - CARD_ID_LINE_MAX)  # 'older' that the cap alone causes
+        best = None
+        for hint_len in range(CARD_HINT_TOKENS, CARD_HINT_MIN_TOKENS - 1, -1):
+            plan = self._allocate(avail_tokens, m, hint_len)
+            if not plan["bare"] and plan["older"] <= complete:
+                return plan
+            if best is None or len(plan["hinted"]) > len(best["hinted"]):
+                best = plan
+        return best
+
+    def _allocate(self, avail_tokens: int, m: int, hint_len: int) -> dict:
+        """One split for `avail_tokens`, with hints of at most hint_len tokens.
+        Costs are in quarter tokens so the many small hint entries are not each rounded up."""
+        n = len(self.items)
+        avail = max(0, avail_tokens) * 4
+        cap = CARD_ID_LINE_MAX
+        q = lambda t: sum(_char_quarters(c) for c in t)  # noqa: E731
+
+        def acc(costs):
+            out = [0]
+            for c in costs:
+                out.append(out[-1] + c)
+            return out
+
+        shorts = [_clip_tokens(t, CARD_SHORT_LINE_TOKENS) for t in self.items]
+        hint_text = [f"{d} {_decision_hint(t, hint_len)}" if d else ""
+                     for t, d in zip(self.items, self.ids)]
+        F = acc(_line_tokens(f"- {t}") * 4 for t in self.full_text)
+        S = acc(_line_tokens(f"- {t}") * 4 for t in shorts)
+        # an entry plus " · ", plus its share of the line prefix, newline and rounding
+        H = acc(q(f"{e} · ") + 3 if e else 0 for e in hint_text)
+        B = acc(q(f"{d}, ") if d else 0 for d in self.ids)
+
+        def cover(p: int) -> int:  # every remaining id item (up to the cap) as a hint
+            return H[min(m, p + cap)] - H[p] if p < m else 0
+
+        a = 1
+        for a2 in range(2, n + 1):
+            if F[a2] > avail * CARD_FULL_SHARE:
+                break
+            if F[a2] + cover(a2) <= avail:
+                a = a2
+        k = 0
+        for k2 in range(0, n - a + 1):
+            if F[a] + S[a + k2] - S[a] + cover(a + k2) <= avail:
+                k = k2
+        p = a + k
+        used = F[a] + S[p] - S[a]
+        hinted, bare, older = [], [], 0
+        if p < m:
+            end = min(m, p + cap)
+            h = 0
+            for h2 in range(end - p, -1, -1):        # most hints that still leave room for bare ids
+                if used + H[p + h2] - H[p] + B[end] - B[p + h2] <= avail:
+                    h = h2
+                    break
+            used += H[p + h] - H[p]
+            b = 0
+            for b2 in range(end - p - h, -1, -1):
+                if used + B[p + h + b2] - B[p + h] <= avail:
+                    b = b2
+                    break
+            hinted = hint_text[p:p + h]
+            bare = list(self.ids[p + h:p + h + b])
+            older = m - p - h - b
+        return dict(full=self.full_text[:a], short=shorts[a:p], hinted=hinted,
+                    bare=bare, older=older, p=p)
+
+    def lines(self) -> str:
+        if not self.items:
+            return "- (none)"
+        out = [self.count_line(len(self.full), len(self.short), len(self.hinted),
+                               len(self.bare), self.older, self.counted)]
+        out += [f"- {t}" for t in self.full + self.short]
+        out += self.hint_lines()
+        if self.older:
+            out.append(self.older_line(self.older))
+        if self.counted:
+            out.append(self.tail_line(self.counted))
+        return "\n".join(out)
 
 
 def _block_card_on_secret(text: str, hub: pathlib.Path) -> None:
@@ -823,8 +1090,8 @@ def write_memory_card(
         hub_text = hub.read_bytes().decode("cp1252", errors="replace")
     except OSError:
         pass
-    # Read wide, filter, rank, then fit a character budget. Replaced decisions
-    # and answered questions must not crowd live ones out of a short window.
+    # Read the whole section (up to SECTION_READ_CEILING bullets), drop replaced
+    # decisions and answered questions, rank, then fill the token budgets.
     questions = _rank_questions(
         _usable_bullets(section_bullets(hub_text, "Open questions", QUESTION_READ_LIMIT),
                         QUESTION_READ_LIMIT)
@@ -861,47 +1128,51 @@ def write_memory_card(
             f"{shown}\n\n"
         )
         proposal_rule = (
-            "- Unconfirmed decisions are not settled: do not act on them. Each is asked about once "
-            "(at the end of the turn it was spotted); if the user leaves it, do not ask again.\n"
+            "- Unconfirmed decisions are not settled: do not act on them. Ask about each "
+            "once; if the user leaves it, do not ask again.\n"
         )
 
     decision_rule = _card_decision_rule(root)
 
-    def build(q_lines: str, d_lines: str) -> str:
-        return (
-            f"schema: {CARD_SCHEMA}\n"
-            f"status: {status}\n"
-            f"written_at: {written}\n"
-            f"stale_after_hours: {CARD_STALE_AFTER_HOURS}\n"
-            f"project: {name}\n"
-            f"session_id: {session_id or '(none)'}\n"
-            f"dashboard: {dash}\n"
-            f"\n"
-            f"## Open questions\n{q_lines}\n"
-            f"\n"
-            f"## Open decisions\n{d_lines}\n"
-            f"\n"
-            f"{proposal_block}"
-            f"## Agent rules\n"
-            f"- If schema is not {CARD_SCHEMA}: MEMORY: INVALID — do not invent.\n"
-            f"- If written_at older than stale_after_hours: STALE — do not treat as current.\n"
-            f"- Do not read ~/RavenVault or knowledge-graph.json unless asked. "
-            f"To search past notes when asked: "
-            f"python3 scripts/memory/memory-search.py \"<words>\" "
-            f"(read-only; plugin-only project: use ${{CLAUDE_PLUGIN_ROOT}}/scripts/memory/memory-search.py; "
-            f"see docs/MEMORY-VERBS.md).\n"
-            f"{decision_rule}"
-            f"{proposal_rule}"
-        )
+    # Budgets in estimated tokens; room one list does not use goes to the other.
+    show_ok = _decision_show_supported()
+    d_list = CardList("decision", decisions, show_ok)
+    q_list = CardList("question", questions, show_ok)
+    d_budget, q_budget = _card_budgets(root)
+    d_eff, q_eff = d_budget, q_budget
+    if d_budget and q_budget:
+        d_eff = d_budget + max(0, q_budget - q_list.full_cost())
+        q_eff = q_budget + max(0, d_budget - d_list.full_cost())
+    d_lines = d_list.fill(d_eff).lines()
+    q_lines = q_list.fill(q_eff).lines()
 
-    # Room for the two lists = cap minus everything else on the card.
-    placeholder = "- (none)"
-    fixed = len(build(placeholder, placeholder)) - 2 * (len(placeholder) + 1)
-    room = max(CARD_MIN_LIST_ROOM, CARD_MAX_CHARS - fixed)
-    d_budget = int(room * CARD_DECISION_SHARE)
-    q_shown, q_more = _fit_to_budget(questions, room - d_budget)
-    d_shown, d_more = _fit_to_budget(decisions, d_budget)
-    body = build(_list_lines(q_shown, q_more), _list_lines(d_shown, d_more))
+    search_any = 'memory-search.py "<words>"'
+    lookup = f"decision.py show D<n> (or {search_any})" if show_ok else search_any
+    body = (
+        f"schema: {CARD_SCHEMA}\n"
+        f"status: {status}\n"
+        f"written_at: {written}\n"
+        f"stale_after_hours: {CARD_STALE_AFTER_HOURS}\n"
+        f"project: {name}\n"
+        f"session_id: {session_id or '(none)'}\n"
+        f"dashboard: {dash}\n"
+        f"\n"
+        f"## Open questions\n{q_lines}\n"
+        f"\n"
+        f"## Open decisions\n{d_lines}\n"
+        f"\n"
+        f"{proposal_block}"
+        f"## Agent rules\n"
+        f"- schema not {CARD_SCHEMA}: INVALID, do not invent. Past stale_after_hours: STALE.\n"
+        f"- Do not read ~/RavenVault or knowledge-graph.json unless asked. Decisions are in the "
+        f"hub; .raven/decisions.json is settings.\n"
+        f"- Run each script named on this card as python3 \"{_card_scripts_dir()}/<script>\" "
+        f"(not ./scripts).\n"
+        f"- Before answering about or editing an area the full lines miss: {lookup} "
+        f"for short or also-live lines that may apply.\n"
+        f"{decision_rule}"
+        f"{proposal_rule}"
+    )
     # Final check on what is actually written (header, markers, rules too).
     _block_card_on_secret(body, hub)
     dest = memory_card_path(root)
@@ -910,29 +1181,22 @@ def write_memory_card(
     return dest
 
 
-def _card_decision_rule(root: pathlib.Path) -> str:
-    """The card's decision rule. With .raven/decisions.json auto=off: record only on request.
-    Otherwise the agent proposes any decision it hears and asks in the same reply."""
-    tool = "python3 scripts/memory/decision.py"
-    where = ("(plugin-only project: use ${CLAUDE_PLUGIN_ROOT}/scripts/memory/decision.py; "
-             "see docs/MEMORY-VERBS.md)")
+def _card_decision_rule(root: pathlib.Path, dec: str = "decision.py") -> str:
+    """The card's decision rule (short; the full rule is in docs/MEMORY-VERBS.md).
+    With .raven/decisions.json auto=off: record only on request. Otherwise the
+    agent proposes any decision it hears and asks in the same reply."""
     try:
         auto = json.loads((root / ".raven" / "decisions.json").read_text(encoding="utf-8")).get("auto")
     except (OSError, ValueError, AttributeError):
         auto = None
     if auto == "off":
-        return (f"- Record a decision only if the user asks, or after you list it and they say yes; "
-                f"never silently: {tool} add \"<text>\" | supersede D<n> \"<text>\" {where}.\n")
+        return ("- Record a decision only if the user asks, or after you list it and they say yes; "
+                f"never silently: {dec} add \"<text>\" | supersede D<n> \"<text>\".\n")
     return (
-        f"- Decisions: when the user states or agrees to a decision in any wording (also picking an "
-        f"option you offered), run {tool} propose \"<the decision as one plain sentence>\" --asked and "
-        f"ask in the same reply: Record as decision / Change wording / Drop it. Then {tool} confirm "
-        f"P<n> [--text \"<words>\"] [--supersedes D<n>] or reject P<n>. If it conflicts with a live "
-        f"decision on the card, say which and offer instead: Record, replacing D<n> (confirm P<n> "
-        f"--supersedes D<n>). Counts: how the product or "
-        f"code should be, lasting rules. Not: one-off actions (commit, push, run tests) or questions. "
-        f"Never record a decision without the user's yes; add/supersede only when they ask directly "
-        f"{where}.\n"
+        f"- Decision stated or agreed, any wording (not one-offs): {dec} propose "
+        "\"<sentence>\" --asked; ask: Record as decision / Change wording / Drop it. Yes: "
+        "confirm P<n> (conflicts with a live decision? say which: confirm P<n> --supersedes D<n>). "
+        "No: reject P<n>. Never record a decision without the user's yes.\n"
     )
 
 

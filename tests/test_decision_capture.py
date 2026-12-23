@@ -308,7 +308,7 @@ class TestWhereProposalsShow(VaultBase):
         self.assertIn("P2 · ", block)
         self.assertIn("P1 · ", block)
         self.assertNotIn("P3", block)
-        self.assertIn("decision.py confirm P<n>", card)
+        self.assertIn("Yes: confirm P<n>", card)
         self.assertIn("D1 · ", card[card.index("## Open decisions"): card.index("## Unconfirmed")])
 
     def test_card_has_no_proposal_block_without_open_proposals(self):
