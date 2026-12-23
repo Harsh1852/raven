@@ -258,8 +258,9 @@ def show_scan(r):
     for line in r["findings"] + r["notes"]:
         print(f"      {line}")
 
-def check(files, llm_flag=None, provider=None, model=None):
+def check(files, llm_flag=None, provider=None, model=None, folder=None):
     """Raven's patterns, then SkillSpector as the team and personal settings say.
+    folder: scan that folder in place (--rescan) instead of a temporary copy of files.
     Returns (blocked, warns, scan): scan is SkillSpector's result, or None if it did not run."""
     blocked, warns = audit(files)
     ss = load_skill_scan()
@@ -276,7 +277,7 @@ def check(files, llm_flag=None, provider=None, model=None):
     if cfg["unmet"]:
         warns.append(f"❌ BLOCKED: {cfg['unmet']}")
         return True, warns, None
-    tmp = write_temp(files)
+    tmp = folder or write_temp(files)
     try:
         run_llm = cfg["llm"] == "run"
         print()
@@ -297,7 +298,8 @@ def check(files, llm_flag=None, provider=None, model=None):
                     r = ss.scan(tmp, llm=True, provider=cfg["provider"], model=cfg["model"])
                     show_scan(r)
     finally:
-        shutil.rmtree(tmp, ignore_errors=True)
+        if not folder:
+            shutil.rmtree(tmp, ignore_errors=True)
     if r["verdict"] == "fallback":
         if cfg["mode"] == "required":
             warns.append(f"❌ BLOCKED: SkillSpector is required (skillscan settings) but did not run: {r['reason']}")
@@ -447,6 +449,101 @@ def record_scan(m, name, files, scan):
         m["skill_search"]["scans"] = {}
     m["skill_search"]["scans"][name] = scan_record(files, scan)
 
+def read_folder(path):
+    """{relative path: bytes} for a skill folder on disk. Symlinks are skipped, not followed."""
+    files, total = {}, 0
+    for top, dirs, names in os.walk(path):
+        dirs[:] = sorted(d for d in dirs if not os.path.islink(os.path.join(top, d)))
+        for n in sorted(names):
+            full = os.path.join(top, n)
+            if os.path.islink(full) or not os.path.isfile(full):
+                continue
+            with open(full, "rb") as f:
+                data = f.read()
+            total += len(data)
+            if len(files) >= MAX_FILES or total > MAX_BYTES:
+                raise ValueError(f"more than {MAX_FILES} files or {MAX_BYTES} bytes")
+            files[os.path.relpath(full, path).replace(os.sep, "/")] = data
+    return files
+
+def scan_status(m, name, files):
+    """'unchanged' / 'changed' since the recorded scan, or 'never' scanned; and the record."""
+    sk = m.get("skill_search") if isinstance(m.get("skill_search"), dict) else {}
+    scans = sk.get("scans") if isinstance(sk.get("scans"), dict) else {}
+    rec = scans.get(name) if isinstance(scans.get(name), dict) else None
+    if rec is None:
+        return "never", None
+    return ("unchanged" if rec.get("sha256") == folder_digest(files) else "changed"), rec
+
+def skill_folders():
+    if not os.path.isdir(SKILLS_DIR):
+        return []
+    return sorted(d for d in os.listdir(SKILLS_DIR)
+                  if not d.startswith(".") and os.path.isdir(os.path.join(SKILLS_DIR, d)))
+
+def folder_line(m, name):
+    """One --list line: scan state, scanner/result/date, and who installed it."""
+    ref = installed_from(m, name)
+    who = f"from {ref}" if ref else "not installed by Raven"
+    try:
+        state, rec = scan_status(m, name, read_folder(os.path.join(SKILLS_DIR, name)))
+    except (OSError, ValueError) as e:
+        return f"  {R}✗ {name}{N}  could not read: {e} ({who})"
+    if state == "never":
+        return f"  {Y}? {name}{N}  never scanned ({who})"
+    what = f"{rec.get('scanner')}, {rec.get('result')}, {rec.get('date')}"
+    if state == "changed":
+        return f"  {Y}⚠ {name}{N}  changed since scan ({what}) ({who})"
+    return f"  {G}✅ {name}{N}  scanned ({what}) ({who})"
+
+def rescan(target, all_folders, llm_flag, provider, model):
+    """--rescan: scans skill folders in place. Prints every result; saves the new scan
+    records only after a yes typed in a real terminal. Never deletes anything."""
+    m = load_manifest()
+    if all_folders:
+        names = skill_folders()
+    elif target and NAME_OK.match(target) and os.path.isdir(os.path.join(SKILLS_DIR, target)):
+        names = [target]
+    else:
+        print(f"{R}❌ No skill folder {os.path.join(SKILLS_DIR, target or '?')}. "
+              f"Use --rescan <name> or --rescan --all.{N}"); sys.exit(1)
+    if not names:
+        print(f"{Y}No skill folders in {SKILLS_DIR}.{N}"); return
+    records, blocked_any = {}, []
+    for name in names:
+        path = os.path.join(SKILLS_DIR, name)
+        ref = installed_from(m, name)
+        try:
+            files = read_folder(path)
+        except (OSError, ValueError) as e:
+            print(f"\n{R}✗ {name}: could not read: {e}{N}"); continue
+        state, _ = scan_status(m, name, files)
+        label = {"unchanged": "unchanged since its last scan", "changed": "CHANGED since its last scan",
+                 "never": "never scanned"}[state]
+        print(f"\n{W}{name}{N} — {f'installed by Raven from {ref}' if ref else 'not installed by Raven'}; {label}")
+        blocked, warns, scan = check(files, llm_flag, provider, model, folder=path)
+        [print(f"  {w}") for w in warns] if warns else print(f"  {G}✅ No issues{N}")
+        if blocked:
+            blocked_any.append(name)
+            print(f"  {R}❌ {name} fails the check. It is still installed at {path}; "
+                  f"remove it if you do not trust it.{N}")
+        records[name] = (files, scan)
+    if records and os.path.isfile(MANIFEST):
+        script = sys.argv[0].replace("\\", "/")
+        again = f"python3 {script} " + " ".join(a if " " not in a else f'"{a}"' for a in sys.argv[1:])
+        if confirm_in_terminal(f"Save {len(records)} scan record(s) to {MANIFEST}?", again):
+            m = load_manifest()
+            for name, (files, scan) in records.items():
+                record_scan(m, name, files, scan)
+            save_manifest(m)
+            print(f"{G}✅ Saved skill_search.scans for: {', '.join(records)}{N}")
+        else:
+            print(f"{Y}Not saved.{N}")
+    elif records:
+        print(f"\n{Y}No {MANIFEST}: results shown, nothing saved.{N}")
+    if blocked_any:
+        sys.exit(1)
+
 def install(name, files, ref, bucket, scan=None):
     """Writes the skill folder and records it in the manifest as one step.
     The files go to a temporary folder first; any failure removes it and leaves
@@ -491,6 +588,9 @@ def main():
     p.add_argument("--query")
     p.add_argument("--install")
     p.add_argument("--list", action="store_true")
+    p.add_argument("--rescan", nargs="?", const="", metavar="NAME",
+                   help="scan an installed skill folder again (or --rescan --all)")
+    p.add_argument("--all", action="store_true", help="with --rescan: every folder in .claude/skills")
     p.add_argument("--scanner-llm", choices=("on", "off"),
                    help="personal SkillSpector LLM setting; on needs --provider and --model")
     llm = p.add_mutually_exclusive_group()
@@ -506,12 +606,20 @@ def main():
         set_scanner_llm(args.scanner_llm, args.provider, args.model)
         return
 
+    if args.rescan is not None:
+        rescan(args.rescan, args.all, args.llm, args.provider, args.model)
+        return
+
     if args.list:
         m = load_manifest()
         for src,skills in m.get("approved_skills",{}).items():
             if isinstance(skills,list) and skills:
                 print(f"\n{B}{src}:{N}")
                 [print(f"  ✅ {s}") for s in skills]
+        folders = skill_folders()
+        if folders:
+            print(f"\n{B}Skill folders ({SKILLS_DIR}):{N}  ✅ scanned  ⚠ changed since scan  ? never scanned")
+            [print(folder_line(m, f)) for f in folders]
         return
 
     if args.query:
