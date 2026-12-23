@@ -1,0 +1,1 @@
+../../scripts/guards/skill-scan.py
