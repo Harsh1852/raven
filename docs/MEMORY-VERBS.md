@@ -13,6 +13,7 @@ A small, stable list of things the agent can do with project memory. A verb mark
 | expire | built | `python3 scripts/memory/decision.py expire [--days N]` (the capture also does this every turn) |
 | export | built | `python3 scripts/memory/decision.py export [--project P \| --all-projects] [--dry-run]`; `export --infer-topics [--dry-run]` backfills topics (see "Topics") |
 | show | built | `python3 scripts/memory/decision.py show D<n> [D<m> …] \| --all [--project P]` (read-only: full hub lines, replaced ones too, secrets masked; exit 2 for an unknown id) |
+| related | built | `python3 scripts/memory/memory-search.py --related <path\|topic> [--project P] [--all] [--limit N]` (read-only: what is recorded about a file or area; see "Related") |
 | delta | planned, not built, not yet defined | |
 
 ## Rules
@@ -193,6 +194,29 @@ Read-only keyword search. No index, no model call, no network, nothing is writte
 - **Output:** the top 8 (`--limit N`), each as `[n] kind path:line  text` with the text cut at 200 characters, then `(+N more matches not shown; use --limit)` when there are more. Files that could not be read or were over 512 KB are listed as a `note:`.
 - **Secrets:** printed lines go through the same masker as the writes (`[REDACTED:<label>]`). If the masker is missing, nothing is printed.
 - **Exit codes:** `0` results, `1` searched and nothing matched, `2` bad input (empty query, bad `--limit`), `3` unavailable: no vault, no notes for that project (check `--project`), every file unreadable, or masker missing. Exit 3 means nothing was searched, which is different from "no results".
+
+## Related (`--related`)
+
+"What is recorded about the code I'm about to change?" Read-only, like `recall`: no model call, no network, nothing written.
+
+```
+$ memory-search.py --related src/orders/totals.py
+topic: orders  (from src/orders/totals.py)
+decisions (live)
+  D7  2026-12-23  Round order totals per line, not per order
+  D4  2026-12-10  Orders store prices in cents
+unconfirmed
+  P9  2026-12-23  Keep cancelled orders for 90 days
+concept   concepts/raven-orders.md  (12 files, last 2026-12-22)
+sessions  2026-12-22, 2026-12-19, 2026-12-15  (wrote files in orders)
+note: 3 live decisions have no topic; use a keyword search for those
+```
+
+- **Path or topic:** the argument is a path when it has a `/`, `\` or `.`, or names a file in the project (`Makefile`). A path is made project-relative with `topics.relative_path` (Windows paths, any case) and mapped with `topic_for`. Anything else is a topic name; it must be known: on one of this project's D or P lines, a concept note of the project, or a name `topics.py` gives.
+- **Reads** this project's hub (live D lines and open P lines whose `topics:` names the topic), its concept note `concepts/<project>-<topic>.md` (`files`, `last_seen`; a missing note is fine) and the `### Top files` lists of its session notes.
+- **Limits:** 8 decisions (`--limit N` changes it), 3 proposals, 5 sessions, each with `(+N more)`. Live decisions newest first. Replaced ones are left out; `--all` lists them struck, after the live ones (`~~D1~~ … (replaced by D3)`).
+- **No topic:** the last line counts live decisions without topics (numbered and hand-typed); a keyword search finds those. A path whose file has no topic gets `has no topic; try a keyword search: memory-search.py "<file name>"`.
+- **Same rules as `recall`:** printed lines go through the secret masker, and nothing is printed if it is missing. Exit codes: `0` something recorded, `1` nothing for the topic (also an unknown topic, a path with no topic or outside the project), `2` bad input (empty argument; words, `--any` or `--all-projects` with `--related`; `--all` without it), `3` unavailable (no notes for the project, masker missing).
 
 ## Concepts (`knowledge-extract.py`, Stop hook)
 

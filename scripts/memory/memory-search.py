@@ -5,6 +5,7 @@ Read-only, rule-based: no index, no model call, no network, no writes.
 Run it only when the user asks to look something up.
 
   memory-search.py "<words>" [--limit N] [--any] [--project P] [--all-projects]
+  memory-search.py --related <path|topic> [--project P] [--all] [--limit N]
 
 Searches, for the project (default: from .raven/manifest.json or git):
   - the hub              ~/RavenVault/projects/<project>.md
@@ -17,6 +18,10 @@ A line matches when it holds every word (case-insensitive); --any means at
 least one. Results come back best first: live decisions, other hub lines,
 decision notes, concept notes, session notes; newer before older; replaced
 decisions last and marked. Printed lines are passed through the secret masker.
+
+--related answers "what is recorded about this file or area?": the live decisions
+and open proposals whose `topics:` field names the topic, its concept note and the
+sessions that wrote files of that topic. Read-only too; see related().
 
 Exit codes: 0 results printed, 1 searched, nothing matched, 2 bad input,
 3 search unavailable (nothing was searched, or it could not be done safely).
@@ -291,6 +296,191 @@ def _mask(text: str) -> str:
     return res[0]
 
 
+# --- --related: what is recorded about a file or a topic (Stage H2) ---------------------------
+RELATED_DECISIONS = 8
+RELATED_PROPOSALS = 3
+RELATED_SESSIONS = 5
+_ENTRY_RE = re.compile(r"^## Session Entry", re.M)
+_TOP_FILES_RE = re.compile(r"^### Top files[ \t]*$", re.M)
+_NEXT_SECTION_RE = re.compile(r"^(?:#{2,3} |---\s*$)", re.M)
+_FILE_LINE_RE = re.compile(r"^- `([^`]+)`\s*$")
+_DEC_SECTION_RE = re.compile(r"^##[ \t]+Key decisions[ \t]*$", re.M | re.I)
+
+
+def _read_note(path: pathlib.Path) -> Optional[str]:
+    try:
+        if path.stat().st_size > MAX_FILE_BYTES:
+            return None
+        return _decode(path.read_bytes()).replace("\r\n", "\n")
+    except OSError:
+        return None
+
+
+def _known_topics(project: str, hub_text: str, dec_mod, topics_mod) -> set[str]:
+    """Topic names this lookup accepts: any on this project's D or P lines, any with a
+    concept note for the project, and every name topics.py gives."""
+    known = {t for _, t in topics_mod.KEYWORD_TOPICS} | set(topics_mod.TOPIC_ICONS)
+    for row in dec_mod.hub_decisions(hub_text) + dec_mod.hub_proposals(hub_text):
+        known.update(row.get("topics") or [])
+    prefix = f"{project}-"
+    for p in _list_md(vc.CONCEPTS):
+        if p.stem.startswith(prefix):
+            known.add(p.stem[len(prefix):])
+    return known
+
+
+def _hand_typed_live(hub_text: str) -> int:
+    """Live bullets under Key decisions that are not D<n> lines (hand-typed): no topic."""
+    m = _DEC_SECTION_RE.search(hub_text)
+    if m is None:
+        return 0
+    nxt = re.search(r"^##\s+", hub_text[m.end():], re.M)
+    block = hub_text[m.end(): m.end() + nxt.start() if nxt else len(hub_text)]
+    n = 0
+    for ln in block.splitlines():
+        s = ln.strip()
+        if not s.startswith("- "):
+            continue
+        body = s[2:].strip()
+        if (re.match(r"^(~~)?D\d+ · \d{4}-", body) or body.startswith("~~")
+                or vc._is_placeholder(body) or "superseded" in body.lower()):
+            continue
+        n += 1
+    return n
+
+
+def _session_dates(project: str, topic: str, root: pathlib.Path, topics_mod) -> list[str]:
+    """Dates of this project's session notes that list a written file of `topic`, newest first."""
+    dates = []
+    for p in _list_md(vc.SESSIONS):
+        m = _SESSION_RE.match(p.name)
+        if not m or m.group(2) != project:
+            continue
+        text = _read_note(p)
+        if not text:
+            continue
+        hit = False
+        for tm in _TOP_FILES_RE.finditer(text):
+            nxt = _NEXT_SECTION_RE.search(text, tm.end())
+            for line in text[tm.end(): nxt.start() if nxt else len(text)].splitlines():
+                fm = _FILE_LINE_RE.match(line.strip())
+                rel = topics_mod.relative_path(fm.group(1), str(root), project) if fm else None
+                if rel and topics_mod.topic_for(rel) == topic:
+                    hit = True
+                    break
+            if hit:
+                break
+        if hit:
+            dates.append(m.group(1))
+    return sorted(set(dates), reverse=True)
+
+
+def _looks_like_path(target: str, root: pathlib.Path) -> bool:
+    if any(c in target for c in "/\\."):
+        return True
+    try:
+        return (root / target).is_file()
+    except OSError:
+        return False
+
+
+def related(target: str, *, project: str, root: pathlib.Path, limit: int = RELATED_DECISIONS,
+            show_all: bool = False) -> tuple[int, list[str]]:
+    """(exit code, output lines) for --related. Lines are not masked yet: run() masks them."""
+    import decision as dec_mod  # noqa: E402 — same folder; imported here so plain search never needs it
+    import topics as topics_mod  # noqa: E402
+
+    target = target.strip()
+    hub = vc.PROJECTS / f"{project}.md"
+    hub_text = (_read_note(hub) or "") if hub.is_file() else ""
+    if not hub.is_file() and not any(
+            _SESSION_RE.match(p.name) and _SESSION_RE.match(p.name).group(2) == project
+            for p in _list_md(vc.SESSIONS)):
+        raise Unavailable(f"no memory notes found for project '{project}' in {vc.VAULT}; nothing was "
+                          f"searched (check --project)")
+
+    source = ""
+    if _looks_like_path(target, root):
+        rel = topics_mod.relative_path(target, str(root), project)
+        if rel is None:
+            return 1, [f"memory-search: {target} is outside project '{project}' ({root}); "
+                       f"no topic to look up"]
+        topic = topics_mod.topic_for(rel)
+        if not topic:
+            name = rel.rsplit("/", 1)[-1]
+            return 1, [f"memory-search: {rel} has no topic (tool, docs-less or unclear file); "
+                       f"try a keyword search: memory-search.py \"{name}\""]
+        source = f"  (from {rel})"
+    else:
+        topic = topics_mod.slug(target)
+        known = _known_topics(project, hub_text, dec_mod, topics_mod)
+        if topic not in known:
+            mine = sorted({t for row in dec_mod.hub_decisions(hub_text) + dec_mod.hub_proposals(hub_text)
+                           for t in row.get("topics") or []})
+            hint = f"; this project's topics: {', '.join(mine)}" if mine else ""
+            return 1, [f"memory-search: unknown topic '{target}'{hint}. "
+                       f"For a file, give its path; for words, run memory-search.py \"<words>\""]
+
+    rows = dec_mod.hub_decisions(hub_text)
+    live = [r for r in rows if not r["struck"]]
+    mine = [r for r in rows if topic in (r.get("topics") or []) and (show_all or not r["struck"])]
+    mine.sort(key=lambda r: (not r["struck"], r["date"], r["id"]), reverse=True)  # live first, newest first
+    props = [r for r in dec_mod.hub_proposals(hub_text)
+             if r["state"] == "proposed" and topic in (r.get("topics") or [])]
+    props.sort(key=lambda r: (r["date"], r["id"]), reverse=True)
+    no_topic = sum(1 for r in live if not r.get("topics")) + _hand_typed_live(hub_text)
+
+    out = [f"topic: {topic}{source}"]
+    found = False
+    label = "decisions (live and replaced)" if show_all else "decisions (live)"
+    if mine:
+        found = True
+        out.append(label)
+        for r in mine[:limit]:
+            text = _clip(r["text"])
+            if r["struck"]:
+                by = f" (replaced by D{r['replaced_by']})" if r.get("replaced_by") else " (replaced)"
+                out.append(f"  ~~D{r['id']}~~  {r['date']}  {text}{by}")
+            else:
+                out.append(f"  D{r['id']}  {r['date']}  {text}")
+        if len(mine) > limit:
+            out.append(f"  (+{len(mine) - limit} more; use --limit)")
+    else:
+        out.append(f"{label}: none with this topic")
+    if props:
+        found = True
+        out.append("unconfirmed")
+        for r in props[:RELATED_PROPOSALS]:
+            out.append(f"  P{r['id']}  {r['date']}  {_clip(r['text'])}")
+        if len(props) > RELATED_PROPOSALS:
+            out.append(f"  (+{len(props) - RELATED_PROPOSALS} more)")
+    cpath = vc.CONCEPTS / f"{project}-{topic}.md"
+    ctext = _read_note(cpath) if cpath.is_file() else None
+    if ctext is not None:
+        found = True
+        meta, _ = _front_matter(ctext.split("\n"))
+        bits = []
+        if meta.get("files"):
+            bits.append(f"{meta['files']} files")
+        if meta.get("last_seen"):
+            bits.append(f"last {meta['last_seen']}")
+        out.append(f"concept   concepts/{cpath.name}" + (f"  ({', '.join(bits)})" if bits else ""))
+    else:
+        out.append("concept   none yet (written once 2 files of this topic were written)")
+    dates = _session_dates(project, topic, root, topics_mod)
+    if dates:
+        found = True
+        more = f" (+{len(dates) - RELATED_SESSIONS} more)" if len(dates) > RELATED_SESSIONS else ""
+        out.append(f"sessions  {', '.join(dates[:RELATED_SESSIONS])}{more}  (wrote files in {topic})")
+    else:
+        out.append("sessions  none wrote files in this topic")
+    if no_topic:
+        noun = "decision has" if no_topic == 1 else "decisions have"
+        out.append(f"note: {no_topic} live {noun} no topic; use a keyword search for those")
+    return (0 if found else 1), out
+
+
+
 def _parse_limit(raw: str) -> int:
     try:
         n = int(raw)
@@ -305,7 +495,11 @@ def run(argv: list[str], *, root: Optional[pathlib.Path] = None, out=None, err=N
     out = out or sys.stdout
     err = err or sys.stderr
     ap = argparse.ArgumentParser(prog="memory-search.py", description=__doc__.split("\n")[0])
-    ap.add_argument("query", help="words to look for")
+    ap.add_argument("query", nargs="?", default=None, help="words to look for")
+    ap.add_argument("--related", metavar="PATH|TOPIC",
+                    help="what is recorded about a file or a topic (decisions, proposals, concept, sessions)")
+    ap.add_argument("--all", action="store_true", dest="show_all",
+                    help="with --related: also list replaced decisions, struck")
     ap.add_argument("--limit", type=_parse_limit, default=DEFAULT_LIMIT, help="most results to show")
     ap.add_argument("--any", action="store_true", dest="any_mode", help="match lines with any word")
     ap.add_argument("--project", help="project name (default: from .raven/manifest.json or git)")
@@ -315,11 +509,36 @@ def run(argv: list[str], *, root: Optional[pathlib.Path] = None, out=None, err=N
     except SystemExit as exc:
         return int(exc.code) if isinstance(exc.code, int) else 2
 
-    if not args.query.split():
+    root = pathlib.Path(root or os.environ.get("CLAUDE_PROJECT_DIR") or ".").resolve()
+    if args.related is not None:
+        if args.query is not None or args.any_mode or args.all_projects:
+            print("memory-search: --related takes no words, --any or --all-projects", file=err)
+            return 2
+        if not args.related.strip():
+            print("memory-search: --related needs a path or a topic", file=err)
+            return 2
+        project = args.project or vc.manifest_project_name(root)
+        limit = args.limit if "--limit" in argv or any(a.startswith("--limit=") for a in argv) \
+            else RELATED_DECISIONS
+        try:
+            if vc.redact_text_checked("") is None:
+                raise Unavailable("secret masking is unavailable, so nothing is printed")
+            code, lines = related(args.related, project=project, root=root, limit=limit,
+                                  show_all=args.show_all)
+            masked = [_mask(ln) for ln in lines]
+        except Unavailable as exc:
+            print(f"memory-search: UNAVAILABLE — {exc}", file=err)
+            return 3
+        for ln in masked:
+            print(ln, file=out)
+        return code
+    if args.show_all:
+        print("memory-search: --all goes with --related", file=err)
+        return 2
+    if args.query is None or not args.query.split():
         print("memory-search: the query is empty", file=err)
         return 2
 
-    root = pathlib.Path(root or os.environ.get("CLAUDE_PROJECT_DIR") or ".").resolve()
     project = args.project or vc.manifest_project_name(root)
     scope = "all projects" if args.all_projects else f"project '{project}'"
     try:

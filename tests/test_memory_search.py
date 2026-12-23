@@ -6,6 +6,7 @@ import contextlib
 import importlib.util
 import io
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -415,6 +416,165 @@ class TestTopicsField(SearchBase):
         self.assertIn("decision (replaced)", lines[-1])
         rc, out, _ = self.run_search("orders")       # the topic name is searchable text
         self.assertEqual(rc, 0)
+
+
+class TestRelated(SearchBase):
+    """H2: --related <path|topic> — decisions, proposals, concept and sessions for a topic."""
+
+    def setUp(self):
+        super().setUp()
+        self.root = Path(self._td.name) / "repo"
+        (self.root / "src" / "orders").mkdir(parents=True)
+        (self.root / "setup.cfg").write_text("x\n")
+
+    def seed_related(self, n_orders=3, secret=""):
+        dec = "".join(f"- D{i} · 2026-12-{i:02d} · orders rule {i}{secret if i == n_orders else ''} · topics: orders\n"
+                      for i in range(n_orders, 0, -1))
+        self.write(self.projects / f"{PROJECT}.md",
+                   "# hub\n\n## Key decisions\n"
+                   "- D60 · 2026-12-20 · auth uses oauth · topics: auth\n"
+                   "- D51 · 2026-12-19 · no topic one\n"
+                   "- D50 · 2026-12-18 · no topic two · src: ab12\n"
+                   + dec +
+                   "- ~~D40 · 2026-11-01 · old orders rule · topics: orders~~ · replaced by D3\n"
+                   "- hand typed rule\n\n"
+                   "## Proposed decisions\n"
+                   + "".join(f"- P{i} · 2026-12-1{i} · orders idea {i} · topics: orders · via: agent\n" for i in range(4, 0, -1))
+                   + "- ~~P9 · 2026-12-01 · closed orders idea · topics: orders · via: agent~~ · rejected\n"
+                   "- P8 · 2026-12-01 · auth idea · topics: auth · via: agent\n\n## Recent sessions\n- x\n")
+        self.write(self.concepts / f"{PROJECT}-orders.md",
+                   f"---\ntype: concept\nproject: {PROJECT}\ntopic: orders\nlast_seen: 2026-12-22\nfiles: 12\n---\n# orders\n")
+        for date, rel in (("2026-12-01", "src/orders/a.py"), ("2026-12-02", "src/auth/login.py"),
+                          ("2026-12-03", "src/orders/b.py")):
+            self.write(self.sessions / f"{date}-{PROJECT}.md",
+                       f"---\ntype: session\n---\n## Session Entry 10:00\n### Top files\n- `{self.root / rel}`\n\n### Other\n")
+
+    def rel(self, *argv, project=PROJECT):
+        out, err = io.StringIO(), io.StringIO()
+        rc = ms.run(list(argv) + ["--project", project], root=self.root, out=out, err=err)
+        return rc, out.getvalue(), err.getvalue()
+
+    def test_path_gives_topic_decisions_proposals_concept_sessions(self):
+        self.seed_related()
+        before = self.tree_state()
+        rc, out, err = self.rel("--related", "src/orders/totals.py")
+        self.assertEqual(rc, 0, err)
+        lines = out.splitlines()
+        self.assertEqual(lines[0], "topic: orders  (from src/orders/totals.py)")
+        self.assertEqual(lines[1], "decisions (live)")
+        self.assertEqual(lines[2:5], ["  D3  2026-12-03  orders rule 3", "  D2  2026-12-02  orders rule 2",
+                                      "  D1  2026-12-01  orders rule 1"])
+        self.assertIn("unconfirmed", lines)
+        self.assertIn("  P4  2026-12-14  orders idea 4", lines)
+        self.assertIn("  (+1 more)", lines)                         # 4 open, 3 shown; closed P9 not counted
+        self.assertNotIn("closed orders idea", out)
+        self.assertIn("concept   concepts/srch-orders.md  (12 files, last 2026-12-22)", lines)
+        self.assertIn("sessions  2026-12-03, 2026-12-01  (wrote files in orders)", lines)
+        self.assertIn("note: 3 live decisions have no topic; use a keyword search for those", lines)
+        self.assertNotIn("auth", out)
+        self.assertEqual(self.tree_state(), before)                   # writes nothing
+
+    def test_bare_topic_and_case(self):
+        self.seed_related()
+        rc, out, _ = self.rel("--related", "Orders")
+        self.assertEqual(rc, 0)
+        self.assertEqual(out.splitlines()[0], "topic: orders")
+        self.assertIn("  D3  2026-12-03  orders rule 3", out)
+
+    def test_windows_absolute_path(self):
+        self.seed_related()
+        win = str(self.root / "src" / "orders" / "totals.py").replace("/", "\\")
+        rc, out, _ = self.rel("--related", win)
+        self.assertEqual(rc, 0)
+        self.assertIn("(from src/orders/totals.py)", out)
+
+    def test_path_with_no_topic_suggests_a_keyword_search(self):
+        self.seed_related()
+        rc, out, _ = self.rel("--related", "setup.cfg")
+        self.assertEqual(rc, 1)
+        self.assertIn('setup.cfg has no topic', out)
+        self.assertIn('memory-search.py "setup.cfg"', out)
+
+    def test_path_outside_the_project(self):
+        self.seed_related()
+        rc, out, _ = self.rel("--related", "C:\\elsewhere\\orders\\x.py")
+        self.assertEqual(rc, 1)
+        self.assertIn("is outside project", out)
+
+    def test_unknown_topic_lists_this_projects_topics(self):
+        self.seed_related()
+        rc, out, _ = self.rel("--related", "zzzz")
+        self.assertEqual(rc, 1)
+        self.assertIn("unknown topic 'zzzz'; this project's topics: auth, orders", out)
+
+    def test_known_topic_with_nothing_recorded_exits_1(self):
+        self.seed_related()
+        rc, out, _ = self.rel("--related", "deploy")               # a topics.py name
+        self.assertEqual(rc, 1)
+        self.assertIn("decisions (live): none with this topic", out)
+        self.assertIn("concept   none yet", out)
+
+    def test_missing_concept_note_is_fine(self):
+        self.seed_related()
+        rc, out, _ = self.rel("--related", "auth")
+        self.assertEqual(rc, 0)
+        self.assertIn("  D60  2026-12-20  auth uses oauth", out)
+        self.assertIn("concept   none yet", out)
+        self.assertIn("sessions  2026-12-02", out)
+
+    def test_replaced_hidden_unless_all(self):
+        self.seed_related()
+        _, out, _ = self.rel("--related", "orders")
+        self.assertNotIn("D40", out)
+        rc, out, _ = self.rel("--related", "orders", "--all")
+        self.assertEqual(rc, 0)
+        self.assertIn("decisions (live and replaced)", out)
+        self.assertIn("  ~~D40~~  2026-11-01  old orders rule (replaced by D3)", out)
+        lines = out.splitlines()
+        self.assertLess(lines.index("  D1  2026-12-01  orders rule 1"),
+                        lines.index("  ~~D40~~  2026-11-01  old orders rule (replaced by D3)"))
+
+    def test_decision_limit_and_more_marker(self):
+        self.seed_related(n_orders=11)
+        _, out, _ = self.rel("--related", "orders")
+        self.assertEqual(sum(1 for ln in out.splitlines() if re.match(r"^  D\d+  ", ln)), 8)
+        self.assertIn("  (+3 more; use --limit)", out)
+        _, out, _ = self.rel("--related", "orders", "--limit", "20")
+        self.assertNotIn("more; use --limit", out)
+
+    def test_sessions_limit(self):
+        self.seed_related()
+        for d in range(10, 17):
+            self.write(self.sessions / f"2026-12-{d}-{PROJECT}.md",
+                       f"## Session Entry\n### Top files\n- `{self.root / 'src/orders/z.py'}`\n")
+        _, out, _ = self.rel("--related", "orders")
+        self.assertIn("sessions  2026-12-16, 2026-12-15, 2026-12-14, 2026-12-13, 2026-12-12 (+4 more)", out)
+
+    def test_secret_in_a_decision_is_masked(self):
+        self.seed_related(secret=" key sk-" + "A" * 24)
+        rc, out, _ = self.rel("--related", "orders")
+        self.assertEqual(rc, 0)
+        self.assertNotIn("sk-" + "A" * 24, out)
+        self.assertIn("[REDACTED", out)
+
+    def test_no_masker_prints_nothing(self):
+        self.seed_related()
+        with mock.patch.object(vc, "_load_redactor", return_value=None):
+            rc, out, err = self.rel("--related", "orders")
+        self.assertEqual((rc, out), (3, ""))
+        self.assertIn("UNAVAILABLE", err)
+
+    def test_no_notes_for_the_project_is_unavailable(self):
+        rc, out, err = self.rel("--related", "orders", project="nobody")
+        self.assertEqual((rc, out), (3, ""))
+        self.assertIn("no memory notes found for project 'nobody'", err)
+
+    def test_bad_input_exits_2(self):
+        self.seed_related()
+        for argv in (("--related", " "), ("words", "--related", "orders"), ("--related", "orders", "--any"),
+                     ("--related", "orders", "--all-projects"), ("cache", "--all")):
+            rc, _, _ = self.rel(*argv)
+            self.assertEqual(rc, 2, argv)
 
 
 if __name__ == "__main__":

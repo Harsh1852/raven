@@ -92,6 +92,18 @@ class RunsFromSyncedCopy(unittest.TestCase):
         note = (self.home / "RavenVault" / "decisions" / "syncproj-D1.md").read_text(encoding="utf-8")
         self.assertIn("[[concepts/syncproj-orders]]", note)
 
+    def test_related_runs_from_synced_copy_by_absolute_path(self):
+        # the card names the scripts by absolute path; --related must work run that way
+        add = self._run("decision.py", "add", "round per line", "--topic", "orders")
+        self.assertEqual(add.returncode, 0, add.stdout + add.stderr)
+        rel = subprocess.run(
+            [sys.executable, str((self.proj / "scripts" / "memory" / "memory-search.py").resolve()),
+             "--related", str(self.proj / "src" / "orders" / "totals.py")],
+            cwd=self.tmp, env=self.env, capture_output=True, text=True, encoding="utf-8", errors="replace")
+        self.assertEqual(rel.returncode, 0, rel.stdout + rel.stderr)
+        self.assertIn("topic: orders  (from src/orders/totals.py)", rel.stdout)
+        self.assertIn("round per line", rel.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()
