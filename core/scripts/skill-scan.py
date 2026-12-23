@@ -138,13 +138,15 @@ def _fallback(result, reason, path):
 def scan(path, llm=False, provider=None, model=None, timeout=TIMEOUT, announce=True):
     """Scans one skill folder. Returns a dict:
        verdict (pass|warn|block|fallback), reason, scanner, version, recommendation,
-       score, severity, findings (list of str), destination, notes (list of str)."""
+       score, severity, findings (list of str), destination, notes (list of str),
+       llm ({provider, model} when the LLM pass was asked for, else None)."""
     if llm and not provider:
         raise ValueError("the LLM pass needs a provider named by Raven's settings; "
                          "SkillSpector's default provider is never used")
     result = {"verdict": "fallback", "reason": "", "scanner": SCANNER, "version": None,
               "recommendation": None, "score": None, "severity": None, "findings": [],
-              "destination": destination(llm, provider, model), "notes": []}
+              "destination": destination(llm, provider, model), "notes": [],
+              "llm": {"provider": provider, "model": model} if llm else None}
     if not os.path.isdir(path):
         return _fallback(result, f"not a folder: {path}", path)
 

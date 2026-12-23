@@ -3,7 +3,7 @@
 # Sources: built-in Anthropic list + skills.sh directory + GitHub repo search
 # Usage: skill-search.py --query "pdf" | --install "owner/repo@skill" | --list
 
-import argparse, json, sys, os, re, shutil, tempfile, uuid, urllib.request, urllib.parse
+import argparse, datetime, hashlib, json, sys, os, re, shutil, tempfile, uuid, urllib.request, urllib.parse
 
 MANIFEST   = ".raven/manifest.json"
 SKILLS_DIR = ".claude/skills"
@@ -419,7 +419,35 @@ def record(m, name, ref, bucket):
     m["skill_search"]["installed"][name] = ref.strip()
     return added
 
-def install(name, files, ref, bucket):
+def folder_digest(files):
+    """sha256 over the sorted relative paths and each file's sha256. The same files
+    give the same value whether they were just downloaded or read back from disk."""
+    h = hashlib.sha256()
+    for rel in sorted(files):
+        h.update(rel.replace("\\", "/").encode("utf-8") + b"\0")
+        h.update(hashlib.sha256(files[rel]).hexdigest().encode("ascii") + b"\n")
+    return h.hexdigest()
+
+def scan_record(files, scan):
+    """What skill_search.scans[name] holds for these files and this scan (None: no SkillSpector)."""
+    ran = scan is not None and scan.get("verdict") in ("pass", "warn", "block")
+    return {
+        "sha256": folder_digest(files),
+        "scanner": "skillspector" if ran else "raven-patterns",
+        "version": scan.get("version") if ran else None,
+        "result": scan["verdict"] if ran else "patterns-only",
+        "llm": scan.get("llm") if ran else None,
+        "date": datetime.date.today().isoformat(),
+    }
+
+def record_scan(m, name, files, scan):
+    if not isinstance(m.get("skill_search"), dict):
+        m["skill_search"] = {}
+    if not isinstance(m["skill_search"].get("scans"), dict):
+        m["skill_search"]["scans"] = {}
+    m["skill_search"]["scans"][name] = scan_record(files, scan)
+
+def install(name, files, ref, bucket, scan=None):
     """Writes the skill folder and records it in the manifest as one step.
     The files go to a temporary folder first; any failure removes it and leaves
     the old folder and the manifest as they were. Returns True if newly listed."""
@@ -435,6 +463,7 @@ def install(name, files, ref, bucket):
                 f.write(data)
         m = load_manifest()  # read again: the file may have changed while the prompt waited
         added = record(m, name, ref, bucket)
+        record_scan(m, name, files, scan)
         if os.path.exists(dest):  # an update: keep the old folder until the new one is in place
             aside = os.path.join(SKILLS_DIR, f".{name}.old-{uuid.uuid4().hex[:8]}")
             os.rename(dest, aside)
@@ -550,7 +579,7 @@ def main():
             print(f"{Y}Cancelled.{N}"); return
 
         try:
-            added = install(name, files, fn, bucket)
+            added = install(name, files, fn, bucket, scan)
         except Exception as e:
             print(f"{R}❌ Install failed, nothing was changed: {why(e)}{N}"); sys.exit(1)
         print(f"{G}✅ {'Updated' if update else 'Installed'} {len(files)} file(s) → {dest}{N}")
