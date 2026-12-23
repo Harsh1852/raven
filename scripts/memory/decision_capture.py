@@ -245,8 +245,38 @@ def new_sentences(root: pathlib.Path, session_id: str, transcript: Optional[path
     return found, state, key
 
 
+PMAX_KEY = "_proposals"  # capture-state entry: the highest P id seen at the last end of turn
+
+
+def tag_new_proposals(text: str, topics: list[str], since: Optional[int]) -> tuple[str, list[int]]:
+    """Pure: give open proposals newer than P<since> that have no topics this turn's
+    topics (the agent proposes mid-turn, before the turn's files are known).
+    since=None (no earlier end of turn recorded) tags nothing."""
+    topics = dec.clean_topics(topics)
+    if since is None or not topics:
+        return text, []
+    ids = [r["id"] for r in dec.hub_proposals(text)
+           if r["state"] == "proposed" and r["id"] > since and not r["topics"]]
+    if not ids:
+        return text, []
+
+    def fn(kept):
+        for i, ln in enumerate(kept):
+            im = dec._P_ID_RE.match(ln.strip())
+            if im and not im.group(1) and int(im.group(2)) in ids:
+                kept[i] = dec.with_topics(ln.strip(), topics)
+        return kept
+
+    return dec._edit_proposals(text, fn), ids
+
+
+def max_proposal_id(text: str) -> int:
+    return max((r["id"] for r in dec.hub_proposals(text)), default=0)
+
+
 def apply_capture(
     text: str, sentences: list[str], *, mode: str, date: str, session_id: str, expire_days: int,
+    topics: Optional[list[str]] = None,
 ) -> tuple[str, list[str], int, list[int]]:
     """Pure apart from secret masking: (new hub text, log lines, added, expired ids).
     Raises RuntimeError when masking is unavailable (then nothing may be written)."""
@@ -260,9 +290,10 @@ def apply_capture(
             raise RuntimeError("secret redaction unavailable")
         try:
             if mode == "record":
-                text, line, _ = dec.apply_decision(text, safe, date=date)
+                text, line, _ = dec.apply_decision(text, safe, date=date, topics=topics or None)
             else:
-                text, line = dec.apply_proposal(text, safe, date=date, session=session_id or None, via="words")
+                text, line = dec.apply_proposal(text, safe, date=date, session=session_id or None,
+                                                via="words", topics=topics)
         except dec.DecisionError:
             continue
         known.add(dec.norm(safe))
@@ -274,16 +305,25 @@ def apply_capture(
 
 
 def ask_instruction(rows: list[dict]) -> str:
-    """What the Stop hook tells the agent when it blocks the end of the turn."""
-    items = "\n".join(f'- P{r["id"]}: "{r["text"]}"' for r in rows)
+    """What the Stop hook tells the agent when it blocks the end of the turn. Each item's
+    options show its topics (they come from the turn's files and can be wrong), so the
+    user can correct them; a proposal without topics shows none."""
+    def options(r: dict) -> str:
+        topics = f" (topics: {', '.join(r['topics'])})" if r.get("topics") else ""
+        return f"Record as decision{topics} / Change wording / Drop it"
+
+    items = "\n".join(f'- P{r["id"]}: "{r["text"]}" → {options(r)}' for r in rows)
+    has_topics = any(r.get("topics") for r in rows)
     return (
         "Raven noticed a decision in what the user said, not yet confirmed:\n"
         f"{items}\n"
         "Before ending this turn, ask the user once, briefly (in Claude Code, as a multiple-choice "
-        "question): Record as decision / Change wording / Drop it. If it conflicts with a live decision "
+        f"question): {options(rows[0]) if len(rows) == 1 else 'the options shown for each'}. "
+        + ("Change wording also covers the topic (\"topic: logging\" → --topic logging). " if has_topics else "")
+        + "If it conflicts with a live decision "
         "(see the card's Open decisions), say which one and offer: Record, replacing D<n>. "
         "Do not record it until they answer. "
-        "Then run decision.py confirm P<n> [--text \"<their words>\"] [--supersedes D<n>] or "
+        "Then run decision.py confirm P<n> [--text \"<their words>\"] [--topic <topic>] [--supersedes D<n>] or "
         "decision.py reject P<n>."
     )
 

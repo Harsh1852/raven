@@ -91,7 +91,8 @@ class TestMemoryCard(unittest.TestCase):
         # Default: the agent proposes any decision it hears and asks the user in the same reply.
         # H0: one short line per rule; the details are in docs/MEMORY-VERBS.md.
         self.assertIn('decision.py propose "<sentence>" --asked', text)
-        self.assertIn("ask: Record as decision / Change wording / Drop it", text)
+        self.assertIn("ask: Record as decision (topics: <area>, if set) / Change wording (or topic) / Drop it", text)
+        self.assertIn("--asked [--topic <area>]", text)
         self.assertIn("Never record a decision without the user's yes", text)
         self.assertIn("Yes: confirm P<n>", text)
         self.assertIn("confirm P<n> --supersedes D<n>", text)
@@ -111,7 +112,7 @@ class TestMemoryCard(unittest.TestCase):
         self.assertNotIn("CLAUDE_PLUGIN_ROOT", text)
         self.assertNotIn("superseded", text)
         rules = text[text.index("## Agent rules"):].rstrip()
-        self.assertLess(len(rules) - len(here), 790)  # about 1,250 before H0; the path adds its length
+        self.assertLess(len(rules) - len(here), 850)  # about 1,250 before H0; the path adds its length
         # the Scripts line comes before the first rule that names a script
         self.assertLess(rules.index("Run each script"), rules.index("decision.py show"))
 
@@ -563,6 +564,20 @@ class TestCardTiersH0(unittest.TestCase):
         got = self.check(ranked, card)
         self.assertGreater(got["bare"] + got["older"], 0)
         self.assertEqual(got["full"] + got["short"] + got["hints"] + got["bare"] + got["older"], 120)
+
+    # ── H1: topics on hub lines ──
+    def test_full_lines_show_topics_short_lines_and_hints_do_not(self):
+        ranked = dated(300, lambda i: medium(i) + " · topics: orders, api · src: ab12")
+        card = CardRun(hub(ranked))
+        got = self.check(ranked, card, budget=D_BUDGET + Q_BUDGET)
+        lines = card.block("Open decisions")
+        self.assertIn("· topics: orders, api", lines[1])          # full line, on purpose
+        listed = parse_list(lines)
+        for s in listed["shown"][got["full"]:]:                     # short lines
+            self.assertNotIn("topics", s)
+        for _, hint in listed["hints"]:
+            self.assertNotIn("topics", hint)
+        self.assertGreater(got["hints"], 0)
 
     # ── settings ──
     def test_budgets_come_from_decisions_json(self):

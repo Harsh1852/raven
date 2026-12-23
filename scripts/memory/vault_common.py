@@ -690,6 +690,15 @@ _HINT_FILLER = frozenset(
 )
 
 
+def _decision_core(item: str) -> str:
+    """'D<n> · <date> · <text>' without the fields after the text (topics:, src:, …),
+    for short lines. Hand-typed lines are returned as they are."""
+    m = _DECISION_HEAD_RE.match(item)
+    if not m:
+        return item
+    return item[:m.end()] + " · " + item[m.end():].lstrip(" ·").split(" · ")[0]
+
+
 def _decision_hint(item: str, max_tokens: int = None) -> str:
     """A few words from the start of a decision's text, filler dropped: the
     'what is this about' for a decision listed by id. At most max_tokens."""
@@ -849,7 +858,7 @@ class CardList:
                 out.append(out[-1] + c)
             return out
 
-        shorts = [_clip_tokens(t, CARD_SHORT_LINE_TOKENS) for t in self.items]
+        shorts = [_clip_tokens(_decision_core(t), CARD_SHORT_LINE_TOKENS) for t in self.items]
         hint_text = [f"{d} {_decision_hint(t, hint_len)}" if d else ""
                      for t, d in zip(self.items, self.ids)]
         F = acc(_line_tokens(f"- {t}") * 4 for t in self.full_text)
@@ -1194,9 +1203,10 @@ def _card_decision_rule(root: pathlib.Path, dec: str = "decision.py") -> str:
                 f"never silently: {dec} add \"<text>\" | supersede D<n> \"<text>\".\n")
     return (
         f"- Decision stated or agreed, any wording (not one-offs): {dec} propose "
-        "\"<sentence>\" --asked; ask: Record as decision / Change wording / Drop it. Yes: "
-        "confirm P<n> (conflicts with a live decision? say which: confirm P<n> --supersedes D<n>). "
-        "No: reject P<n>. Never record a decision without the user's yes.\n"
+        "\"<sentence>\" --asked [--topic <area>]; ask: Record as decision (topics: <area>, if set) / "
+        "Change wording (or topic) / Drop it. Yes: confirm P<n> [--text …] [--topic …] (conflicts "
+        "with a live decision? say which: confirm P<n> --supersedes D<n>). No: reject P<n>. "
+        "Never record a decision without the user's yes.\n"
     )
 
 

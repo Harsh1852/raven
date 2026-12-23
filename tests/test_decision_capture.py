@@ -523,6 +523,150 @@ def _env(home: Path) -> dict:
     return env
 
 
+class TestTurnTopics(VaultBase):
+    """H1: proposals made at the end of a turn get the topics of the files that turn wrote."""
+
+    def turn(self):
+        payload = {"session_id": "s1", "transcript_path": str(self.transcript)}
+        with mock.patch("sys.stdout", new=io.StringIO()):
+            return kx.turn(PROJECT, str(self.root), payload=payload, out=io.StringIO())[1]
+
+    def wrote(self, *rels):
+        with self.transcript.open("a", encoding="utf-8") as f:
+            for rel in rels:
+                f.write(json.dumps({"type": "assistant", "message": {"role": "assistant", "content": [
+                    {"type": "tool_use", "name": "Edit",
+                     "input": {"file_path": str(self.root / rel)}}]}}) + "\n")
+
+    def p_rows(self):
+        return {r["id"]: r for r in dec.hub_proposals(vc.read_text_exact(self.hub)[0])}
+
+    def test_phrase_rule_proposal_carries_the_turns_one_topic(self):
+        vc.ensure_project_hub(PROJECT)
+        self.say("Add the view. We decided to keep orders in Postgres.")
+        self.wrote("src/orders/a.py", "src/orders/b.py")
+        self.turn()
+        self.assertEqual(self.p_rows()[1]["topics"], ["orders"])
+        self.assertIn("· topics: orders · via: words", vc.read_text_exact(self.hub)[0])
+
+    def test_turn_that_touched_several_areas_tags_nothing(self):
+        vc.ensure_project_hub(PROJECT)
+        self.say("We decided to keep logs for 30 days.")
+        self.wrote("src/orders/x.py", "src/auth/y.py", "deploy/z.tf")
+        self.turn()
+        self.assertEqual(self.p_rows()[1]["topics"], [])
+        self.assertNotIn("topics:", vc.read_text_exact(self.hub)[0])
+
+    def test_a_readme_next_to_one_area_does_not_split_it(self):
+        vc.ensure_project_hub(PROJECT)
+        self.say("We decided to keep orders in Postgres.")
+        self.wrote("src/orders/x.py", "README.md", "Makefile")   # Makefile has no topic
+        self.turn()
+        self.assertEqual(self.p_rows()[1]["topics"], ["orders"])
+
+    def test_agent_proposal_in_a_mixed_turn_stays_untagged(self):
+        vc.ensure_project_hub(PROJECT)
+        self.turn()
+        self.d("propose", "Keep logs 30 days", "--asked")
+        self.wrote("src/orders/x.py", "src/auth/y.py")
+        self.turn()
+        self.assertEqual(self.p_rows()[1]["topics"], [])
+
+    def test_turn_without_project_files_adds_no_topics(self):
+        vc.ensure_project_hub(PROJECT)
+        self.say("We decided to keep orders in Postgres.")
+        self.turn()
+        self.assertEqual(self.p_rows()[1]["topics"], [])
+
+    def test_agent_proposal_from_this_turn_is_tagged_once_a_turn_was_seen(self):
+        vc.ensure_project_hub(PROJECT)
+        self.turn()                                   # first end of turn: records the last P id
+        self.d("propose", "Keep cancelled orders 90 days", "--asked")
+        self.d("propose", "Use OAuth", "--asked", "--topic", "auth")  # has its own topic
+        self.wrote("src/orders/retention.py")
+        self.turn()
+        rows = self.p_rows()
+        self.assertEqual(rows[1]["topics"], ["orders"])
+        self.assertEqual(rows[2]["topics"], ["auth"])  # never overwritten
+        self.d("propose", "Archive to cold storage", "--asked")
+        self.wrote("src/billing/archive.py")
+        self.turn()
+        rows = self.p_rows()
+        self.assertEqual(rows[3]["topics"], ["payments"])
+        self.assertEqual(rows[1]["topics"], ["orders"])  # older proposals are left alone
+
+    def test_no_earlier_turn_recorded_means_agent_proposals_are_not_guessed(self):
+        vc.ensure_project_hub(PROJECT)
+        self.d("propose", "Keep cancelled orders 90 days", "--asked")
+        self.wrote("src/orders/retention.py")
+        self.turn()
+        self.assertEqual(self.p_rows()[1]["topics"], [])
+
+    def test_confirm_carries_the_turns_topics_and_topic_replaces_them(self):
+        vc.ensure_project_hub(PROJECT)
+        self.say("We decided to keep orders in Postgres. We agreed to drop IE11.")
+        self.wrote("src/orders/totals.py")
+        self.turn()
+        self.d("confirm", "P1")
+        self.d("confirm", "P2", "--topic", "ui")
+        rows = {r["id"]: r for r in dec.hub_decisions(vc.read_text_exact(self.hub)[0])}
+        self.assertEqual({rows[1]["topics"][0], rows[2]["topics"][0]}, {"orders", "ui"})
+
+    def test_tag_new_proposals_is_pure_and_bounded(self):
+        text = ("## Proposed decisions\n- P2 · 2026-01-02 · b · via: agent\n"
+                "- P1 · 2026-01-01 · a · via: agent\n")
+        new, ids = cap.tag_new_proposals(text, ["orders", "x", "y", "z"], since=1)
+        self.assertEqual(ids, [2])
+        self.assertIn("- P2 · 2026-01-02 · b · topics: orders, x, y · via: agent", new)
+        self.assertIn("- P1 · 2026-01-01 · a · via: agent", new)
+        self.assertEqual(cap.tag_new_proposals(text, ["orders"], since=None), (text, []))
+
+    # ── the user sees a proposal's topics when asked about it ──
+    def test_stop_hook_question_shows_the_topics(self):
+        vc.ensure_project_hub(PROJECT)
+        self.say("We decided to keep logs for 30 days.")
+        self.wrote("src/orders/totals.py")
+        ask = cap.ask_instruction(self.turn())
+        self.assertIn("Record as decision (topics: orders) / Change wording / Drop it", ask)
+        self.assertIn('Change wording also covers the topic ("topic: logging" → --topic logging)', ask)
+        self.assertIn("[--topic <topic>]", ask)
+
+    def test_question_without_topics_shows_nothing_extra(self):
+        vc.ensure_project_hub(PROJECT)
+        self.say("We decided to keep logs for 30 days.")
+        ask = cap.ask_instruction(self.turn())
+        self.assertIn("Record as decision / Change wording / Drop it", ask)
+        self.assertNotIn("(topics:", ask)
+        self.assertNotIn("topic: logging", ask)
+
+    def test_each_proposal_gets_its_own_options(self):
+        rows = [{"id": 2, "text": "b", "topics": ["auth"]}, {"id": 1, "text": "a", "topics": []}]
+        ask = cap.ask_instruction(rows)
+        self.assertIn('- P2: "b" → Record as decision (topics: auth) / Change wording / Drop it', ask)
+        self.assertIn('- P1: "a" → Record as decision / Change wording / Drop it', ask)
+        self.assertIn("the options shown for each", ask)
+
+    def test_next_prompt_fallback_shows_the_topics(self):
+        vc.ensure_project_hub(PROJECT)
+        self.say("We decided to keep logs for 30 days.")
+        self.wrote("src/orders/totals.py")
+        payload = {"session_id": "s1", "transcript_path": str(self.transcript), "stop_hook_active": True}
+        with mock.patch("sys.stdout", new=io.StringIO()):
+            self.assertEqual(kx.turn(PROJECT, str(self.root), payload=payload, out=io.StringIO())[1], [])
+        out = io.StringIO()
+        with mock.patch("sys.stdout", new=out):
+            hook.run("turn", root=self.root)
+        self.assertIn("Before starting on this request", out.getvalue())
+        self.assertIn("Record as decision (topics: orders) / Change wording / Drop it", out.getvalue())
+
+    def test_card_rule_has_the_agent_set_the_topic_when_it_proposes(self):
+        with tempfile.TemporaryDirectory() as td:
+            rule = vc._card_decision_rule(Path(td))
+        self.assertIn('propose "<sentence>" --asked [--topic <area>]', rule)
+        self.assertIn("Record as decision (topics: <area>, if set) / Change wording (or topic) / Drop it", rule)
+        self.assertIn("confirm P<n> [--text …] [--topic …]", rule)
+
+
 class TestProcesses(unittest.TestCase):
     """Real processes: the hook exit code, and parallel writers on one hub."""
 

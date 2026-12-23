@@ -148,6 +148,21 @@ class TestDecisionGraph(unittest.TestCase):
         )
         return vault
 
+    def test_decision_note_topic_link_gives_a_decision_to_concept_edge(self):
+        sys.path.insert(0, str(ROOT / "scripts" / "memory"))
+        import decision as dec
+        hub = "---\ntype: project\nname: wardrobe\n---\n# w\n"
+        row = dict(id=1, date="2026-12-23", text="round per line", src=None, replaces=None,
+                   struck=False, replaced_by=None, from_proposal=None, topics=["orders"])
+        with tempfile.TemporaryDirectory() as td:
+            vault = self._vault(td, hub)
+            (vault / "decisions" / "wardrobe-D1.md").write_text(dec.render_note("wardrobe", row), encoding="utf-8")
+            (vault / "concepts" / "wardrobe-orders.md").write_text(
+                "---\ntype: concept\nproject: wardrobe\n---\n# orders\n[[projects/wardrobe]]\n", encoding="utf-8")
+            g = self._build(vault)
+        self.assertIn(("decisions/wardrobe-D1", "concepts/wardrobe-orders", "wikilink"), self._keys(g))
+        self.assertIn(("decisions/wardrobe-D1", "projects/wardrobe", "wikilink"), self._keys(g))
+
     def test_hub_decision_lines_make_no_nodes(self):
         # As on main: "## Key decisions" lines feed the memory card, not the graph.
         with tempfile.TemporaryDirectory() as td:

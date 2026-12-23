@@ -400,5 +400,22 @@ class TestCardRule(unittest.TestCase):
         self.assertIn("schema: 1", text)
 
 
+class TestTopicsField(SearchBase):
+    """H1: a hub line with '· topics: …' is still a decision (live or replaced) to search."""
+
+    def test_lines_with_topics_keep_their_kind(self):
+        self.write(self.projects / f"{PROJECT}.md",
+                   "## Key decisions\n"
+                   "- D2 · 2026-12-02 · round totals per line · topics: orders · src: ab12 · replaces D1\n"
+                   "- ~~D1 · 2026-12-01 · round totals per order · topics: orders~~ · replaced by D2\n")
+        rc, out, _ = self.run_search("round totals")
+        self.assertEqual(rc, 0)
+        lines = [ln for ln in out.splitlines() if ln.startswith("[")]
+        self.assertTrue(lines[0].startswith("[1] decision projects/"), lines)
+        self.assertIn("decision (replaced)", lines[-1])
+        rc, out, _ = self.run_search("orders")       # the topic name is searchable text
+        self.assertEqual(rc, 0)
+
+
 if __name__ == "__main__":
     unittest.main()

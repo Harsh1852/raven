@@ -32,6 +32,7 @@ class ManifestListing(unittest.TestCase):
         for rel in ("scripts/memory/decision.py",
                     "scripts/memory/memory-search.py",
                     "scripts/memory/vault_common.py",
+                    "scripts/memory/topics.py",
                     "scripts/guards/secret_patterns.py"):
             self.assertIn(rel, files)
 
@@ -80,6 +81,16 @@ class RunsFromSyncedCopy(unittest.TestCase):
             encoding="utf-8", errors="replace")
         self.assertNotIn(fake_key, hub)
         self.assertIn("REDACTED", hub)
+
+    def test_add_with_files_gets_topics_in_synced_project(self):
+        # decision.py imports topics.py: it must be synced, and --files must work from the copy
+        add = self._run("decision.py", "add", "round per line",
+                        "--files", str(self.proj / "src" / "orders" / "totals.py"), "--topic", "api")
+        self.assertEqual(add.returncode, 0, add.stdout + add.stderr)
+        hub = (self.home / "RavenVault" / "projects" / "syncproj.md").read_text(encoding="utf-8")
+        self.assertIn("round per line · topics: api, orders", hub)
+        note = (self.home / "RavenVault" / "decisions" / "syncproj-D1.md").read_text(encoding="utf-8")
+        self.assertIn("[[concepts/syncproj-orders]]", note)
 
 
 if __name__ == "__main__":

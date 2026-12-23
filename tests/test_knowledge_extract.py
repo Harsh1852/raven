@@ -239,6 +239,13 @@ class TestExtract(ExtractBase):
         self.assertEqual(n, 0)
         self.assertIn("no project files written this turn", out.getvalue())
 
+    def test_concepts_report_one_topic_per_file(self):
+        self.session("2026-12-20", "## 10:00\n### Top files\n- `/work/shop-api/src/auth/login.py`\n"
+                     "- `/work/shop-api/src/orders/a.py`\n- `/work/shop-api/src/orders/b.py`\n")
+        found = []
+        kx.concepts(PROJECT, REPO, out=io.StringIO(), topics_out=found)
+        self.assertEqual(sorted(found), ["auth", "orders", "orders"])
+
     def test_crlf_session_note_is_read(self):
         path = self.sessions / f"2026-12-22-{PROJECT}.md"
         text = entry(f"{REPO}/src/auth/a.py", f"{REPO}/src/auth/b.py")

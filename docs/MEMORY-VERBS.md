@@ -4,14 +4,14 @@ A small, stable list of things the agent can do with project memory. A verb mark
 
 | Verb | Status | How |
 |---|---|---|
-| remember | built | `python3 scripts/memory/decision.py add "<text>" [--src <commit>]` |
-| supersede | built | `python3 scripts/memory/decision.py supersede D<n> "<text>" [--src <commit>]` |
+| remember | built | `python3 scripts/memory/decision.py add "<text>" [--src <commit>] [--topic T] [--files PATH …]` |
+| supersede | built | `python3 scripts/memory/decision.py supersede D<n> "<text>" [--src <commit>] [--topic T] [--files PATH …]` |
 | recall | built | `python3 scripts/memory/memory-search.py "<words>" [--limit N] [--any] [--project P] [--all-projects]` |
-| confirm | built | `python3 scripts/memory/decision.py confirm P<n> [--text "<words>"] [--supersedes D<n>] [--src <commit>]` |
+| confirm | built | `python3 scripts/memory/decision.py confirm P<n> [--text "<words>"] [--supersedes D<n>] [--src <commit>] [--topic T] [--files PATH …]` |
 | reject | built | `python3 scripts/memory/decision.py reject P<n>` |
-| propose | built | `python3 scripts/memory/decision.py propose "<text>" [--asked] [--via agent\|words]` (the agent, when it hears a decision) |
+| propose | built | `python3 scripts/memory/decision.py propose "<text>" [--asked] [--via agent\|words] [--topic T] [--files PATH …]` (the agent, when it hears a decision) |
 | expire | built | `python3 scripts/memory/decision.py expire [--days N]` (the capture also does this every turn) |
-| export | built | `python3 scripts/memory/decision.py export [--project P \| --all-projects] [--dry-run]` |
+| export | built | `python3 scripts/memory/decision.py export [--project P \| --all-projects] [--dry-run]`; `export --infer-topics [--dry-run]` backfills topics (see "Topics") |
 | show | built | `python3 scripts/memory/decision.py show D<n> [D<m> …] \| --all [--project P]` (read-only: full hub lines, replaced ones too, secrets masked; exit 2 for an unknown id) |
 | delta | planned, not built, not yet defined | |
 
@@ -27,9 +27,10 @@ A small, stable list of things the agent can do with project memory. A verb mark
 One line under `## Key decisions` in `~/RavenVault/projects/<project>.md`, newest first:
 
 ```
-- D3 · 2026-12-14 · chose X because Y · src: <commit> · replaces D1
+- D3 · 2026-12-14 · chose X because Y · topics: orders, api · src: <commit> · replaces D1
 ```
 
+- `topics:` is written only when the decision has topics (see "Topics"). It always comes right after the text; the other fields are read by their prefix, so their order does not matter to the readers.
 - `src:` is written only if you pass `--src`. The text is one line, up to 300 characters; a `·` inside it becomes `;`.
 - `supersede` strikes the old line and keeps it, and the new line says `replaces D<n>`:
 
@@ -39,6 +40,30 @@ One line under `## Key decisions` in `~/RavenVault/projects/<project>.md`, newes
 
 - Nothing is deleted. Replaced lines stay in the hub but are hidden from the memory card.
 - Ids only go up: a new decision gets the highest id in the section plus one, struck lines included.
+
+### Topics
+
+A decision can name the topics it is about: the same names concept notes use (`orders`, `auth`, `database`, …, from `scripts/memory/topics.py`). At most 3; none is fine, and a line without `topics:` works as before. Topics come from files, never from guessing at the wording:
+
+| Source | When |
+|---|---|
+| `--topic orders` (repeat it, or `--topic orders,api`) and `--files src/orders/totals.py …` | On `add`, `supersede`, `propose` and `confirm`. Each file goes through `topics.relative_path` (absolute, relative and Windows paths) and `topics.topic_for`; a file with no topic adds nothing. Ranked as below ("Which file topics count"). Both options together: `--topic` first. |
+| `--src <commit>` and no `--topic`/`--files` | The files `git show --name-only <commit>` lists. No git, a bad commit or no topic gives no topic and no error. |
+| `supersede` with no `--topic`/`--files` | The replaced decision's topics are kept (it is usually the same area). If it had none, the `--src` commit's are used. |
+| End of a turn (`knowledge-extract`) | A topic only when the files the turn wrote agree on **one** (after minority docs/tests are dropped); a turn that touched two or more areas gives no topic. It goes on the P lines the phrase rules add, and on the agent's own proposals from that turn (P ids newer than at the last end of turn, in `.raven/memory/capture-state.json`) that have none; topics the agent set are never touched. Two sessions in one project at the same time can tag each other's proposals; `confirm --topic` fixes that. |
+| `confirm P<n>` | The proposal's topics carry over. `confirm P<n> --topic …` (or `--files`) replaces them, so a wrong guess from the turn's files is fixed when you say yes. |
+
+**You see the topic when you are asked.** The question shows a proposal's topics in its first option, `Record as decision (topics: orders) / Change wording / Drop it`, and nothing extra when it has none. This holds for the end-of-turn question, the next-prompt fallback and the agent's own same-reply question. Turn files can mislead (deciding "keep logs 30 days" while editing `src/orders/` tags it `orders`), so "Change wording" covers the topic too: answer "topic: logging" and the agent runs `confirm P<n> --topic logging`. The agent proposes mid-turn, before the end-of-turn topics exist, so the card's rule has it pass `--topic <area>` (or `--files`) itself when it knows the area; then the topic in its question is the one it set.
+
+**Which file topics count** (commits, `--infer-topics`, `--files` and turns). Each file with a topic counts once. `docs` and `tests` (what `topics.py` gives READMEs, changelogs, `docs/`, `test_*`, `*.spec.*`, `tests/`, …) are padding when their files are **at most half** of the files with a topic: then they are dropped. When they are more than half they stay, and when they are the only topics they stay. The rest is ranked by file count (ties in file order), at most 3. For a turn, the result must be a single topic. Examples: 5 orders + 1 test + README → `orders`; 1 orders + 4 docs + 3 tests → `docs, tests, orders`; only docs → `docs`; `src/orders/x.py` + `README.md` → `orders` (exactly half is dropped); orders + auth + deploy in one turn → no topic. An explicit `--topic docs` or `--topic tests` is always kept.
+
+The hub line is the record (`· topics: orders, api`, on D and P lines). The decision note gets `topics: [orders, api]` in its front matter and a `Topic: [[concepts/<project>-orders]]` line per topic, which is all the vault graph needs for a decision → concept edge. The concept note may not exist yet (it is written once 2 files of the topic were written), so the link can point at a note that comes later.
+
+**Backfill:** `decision.py export --infer-topics [--dry-run]` adds topics to lines (live and replaced) that have a `src:` commit and no topics, from that commit's files. It never overwrites topics, prints every line it changes (`- old` / `+ new`), works on one project (not with `--all-projects`), backs up the hub like any write, and then rewrites the notes. With `--dry-run` it only prints.
+
+The memory card shows `· topics: …` on full lines on purpose. Short lines and hints are cut from the decision text only.
+
+**Two repos with the same name share one hub.** The project name comes from `.raven/manifest.json`'s `project`, else the git remote's repo name, else the folder name. Set `project` in the manifest to keep two unrelated repos (say, two called `api`) apart; they then also keep their topics apart.
 
 ### The decision note
 

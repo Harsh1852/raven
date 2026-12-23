@@ -5,6 +5,8 @@ from __future__ import annotations
 import contextlib
 import io
 import os
+import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -453,6 +455,195 @@ class TestShow(DecisionBase):
         card = vc.write_memory_card(self.root).read_text(encoding="utf-8")
         self.assertIn("(full text: decision.py show D<n>)", card)
 
+
+GIT = shutil.which("git")
+
+
+class TestTopicsH1(DecisionBase):
+    """H1: '· topics: a, b' on hub lines, from --topic / --files / --src, never the wording."""
+
+    def line(self, n):
+        return next(r for r in dec.hub_decisions(vc.read_text_exact(self.hub)[0]) if r["id"] == n)
+
+    def git_repo(self):
+        if not GIT:
+            self.skipTest("git not installed")
+        env = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@e", GIT_COMMITTER_NAME="t",
+                   GIT_COMMITTER_EMAIL="t@e")
+        run = lambda *a: subprocess.run([GIT, "-C", str(self.root), *a], check=True, env=env,  # noqa: E731
+                                        capture_output=True, text=True)
+        run("init", "-q")
+        (self.root / "src" / "billing").mkdir(parents=True)
+        (self.root / "src" / "billing" / "invoice.py").write_text("x = 1\n")
+        (self.root / "src" / "orders").mkdir(parents=True)
+        (self.root / "src" / "orders" / "totals.py").write_text("y = 1\n")
+        run("add", "-A")
+        run("commit", "-q", "-m", "c1")
+        return run("rev-parse", "--short", "HEAD").stdout.strip()
+
+    def test_topic_option_writes_the_field_after_the_text(self):
+        self.seed_template_hub()
+        rc, _, err = self.d("add", "round per line", "--topic", "Orders", "--topic", "api,orders",
+                            "--src", "ff00aa")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(self.decisions()[0], f"D1 · {TODAY} · round per line · topics: orders, api · src: ff00aa")
+        row = self.line(1)
+        self.assertEqual((row["text"], row["topics"], row["src"]), ("round per line", ["orders", "api"], "ff00aa"))
+
+    def test_more_than_three_topics_are_cut_to_three(self):
+        self.seed_template_hub()
+        self.d("add", "x", "--topic", "a,b,c,d", "--topic", "e")
+        self.assertEqual(self.line(1)["topics"], ["a", "b", "c"])
+
+    def test_files_give_topics_windows_and_relative_paths(self):
+        self.seed_template_hub()
+        win = str(self.root / "src" / "orders" / "totals.py").replace("/", "\\\\")
+        rc, _, err = self.d("add", "x", "--files", win, "src/auth/login.py", "Makefile",
+                            "C:\\\\elsewhere\\\\billing\\\\x.py")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(self.line(1)["topics"], ["orders", "auth"])  # outside file and Makefile: none
+
+    def test_a_file_with_no_topic_adds_none(self):
+        self.seed_template_hub()
+        self.d("add", "x", "--files", "Makefile", "setup.cfg")
+        self.assertEqual(self.line(1)["topics"], [])
+        self.assertNotIn("topics:", vc.read_text_exact(self.hub)[0])
+
+    def test_no_topic_line_parses_as_before(self):
+        self.seed_template_hub()
+        self.d("add", "plain", "--src", "zz9")
+        self.assertEqual(self.decisions()[0], f"D1 · {TODAY} · plain · src: zz9")
+        self.assertEqual(self.line(1)["topics"], [])
+
+    # ── which file topics count (docs/tests are padding when they are a minority) ──
+    def test_rank_topics_examples(self):
+        R = dec.rank_topics
+        self.assertEqual(R(["orders"] * 5 + ["tests", "docs"]), ["orders"])
+        self.assertEqual(R(["orders"] + ["docs"] * 4 + ["tests"] * 3), ["docs", "tests", "orders"])
+        self.assertEqual(R(["docs"]), ["docs"])
+        self.assertEqual(R(["tests", "tests"]), ["tests"])
+        self.assertEqual(R(["orders", "docs"]), ["orders"])            # exactly half: dropped
+        self.assertEqual(R(["orders", "docs", "docs"]), ["docs", "orders"])  # more than half: kept
+
+    def test_turn_topic_examples(self):
+        T = dec.turn_topic
+        self.assertEqual(T(["orders", "orders"]), ["orders"])
+        self.assertEqual(T(["orders", "auth", "deploy"]), [])
+        self.assertEqual(T(["orders", "docs"]), ["orders"])
+        self.assertEqual(T(["docs"]), ["docs"])
+        self.assertEqual(T(["docs", "tests"]), [])
+        self.assertEqual(T(["orders"] + ["docs"] * 3), [])                # docs majority: two areas
+        self.assertEqual(T([]), [])
+
+    def test_files_drop_minority_docs_and_tests_but_explicit_topic_stays(self):
+        self.seed_template_hub()
+        files = ["src/orders/a.py", "src/orders/b.py", "src/orders/c.py", "README.md", "tests/test_a.py"]
+        self.d("add", "x", "--files", *files)
+        self.assertEqual(self.line(1)["topics"], ["orders"])
+        self.d("add", "y", "--topic", "docs", "--files", *files)
+        self.assertEqual(self.line(2)["topics"], ["docs", "orders"])
+        self.d("add", "z", "--files", "README.md", "docs/guide.md")
+        self.assertEqual(self.line(3)["topics"], ["docs"])
+
+    def test_src_commit_gives_topics(self):
+        sha = self.git_repo()
+        self.seed_template_hub()
+        rc, _, err = self.d("add", "bill monthly", "--src", sha)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(self.line(1)["topics"], ["payments", "orders"])
+
+    def test_src_commit_drops_minority_docs_and_tests(self):
+        self.git_repo()
+        env = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@e", GIT_COMMITTER_NAME="t",
+                   GIT_COMMITTER_EMAIL="t@e")
+        for rel in ("src/orders/a.py", "src/orders/b.py", "src/orders/c.py", "README.md", "tests/test_a.py"):
+            (self.root / rel).parent.mkdir(parents=True, exist_ok=True)
+            (self.root / rel).write_text("z\n")
+        subprocess.run([GIT, "-C", str(self.root), "add", "-A"], check=True, env=env)
+        subprocess.run([GIT, "-C", str(self.root), "commit", "-q", "-m", "c2"], check=True, env=env)
+        self.assertEqual(dec.topics_for_commit("HEAD", self.root), ["orders"])
+
+    def test_bad_commit_or_no_git_gives_no_topic_and_no_failure(self):
+        self.seed_template_hub()
+        rc, _, err = self.d("add", "x", "--src", "deadbeef")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(self.line(1)["topics"], [])
+        with mock.patch.object(vc, "run", return_value=""):
+            self.assertEqual(dec.topics_for_commit("abc123", self.root), [])
+        self.assertEqual(dec.topics_for_commit("--all", self.root), [])
+
+    def test_explicit_topic_wins_over_src(self):
+        sha = self.git_repo()
+        self.seed_template_hub()
+        self.d("add", "x", "--src", sha, "--topic", "auth")
+        self.assertEqual(self.line(1)["topics"], ["auth"])
+
+    def test_supersede_keeps_old_topics_unless_new_ones_are_given(self):
+        self.seed_template_hub()
+        self.d("add", "A", "--topic", "orders")
+        self.d("supersede", "D1", "B")
+        self.assertEqual(self.line(2)["topics"], ["orders"])
+        struck = self.line(1)
+        self.assertTrue(struck["struck"])
+        self.assertEqual(struck["topics"], ["orders"])  # the struck line keeps its field
+        self.d("supersede", "D2", "C", "--topic", "billing")
+        self.assertEqual(self.line(3)["topics"], ["billing"])
+
+    def test_proposal_topics_carry_over_and_confirm_topic_replaces_them(self):
+        self.seed_template_hub()
+        self.d("propose", "keep cents", "--topic", "orders")
+        self.d("propose", "use oauth", "--files", "src/auth/login.py")
+        rows = {r["id"]: r for r in dec.hub_proposals(vc.read_text_exact(self.hub)[0])}
+        self.assertEqual((rows[1]["topics"], rows[2]["topics"]), (["orders"], ["auth"]))
+        self.assertIn("keep cents · topics: orders · via: agent", vc.read_text_exact(self.hub)[0])
+        self.d("confirm", "P1")
+        self.assertEqual(self.line(1)["topics"], ["orders"])
+        self.d("confirm", "P2", "--topic", "security")
+        self.assertEqual(self.line(2)["topics"], ["security"])
+
+    def test_note_has_topics_and_a_concept_link_per_topic(self):
+        self.seed_template_hub()
+        self.d("add", "round per line", "--topic", "orders,api")
+        note = (self.notes / f"{PROJECT}-D1.md").read_text(encoding="utf-8")
+        self.assertIn("\ntopics: [orders, api]\n", note)
+        self.assertIn(f"Topic: [[concepts/{PROJECT}-orders]]", note)
+        self.assertIn(f"Topic: [[concepts/{PROJECT}-api]]", note)
+        self.d("add", "no topic")
+        self.assertNotIn("topics", (self.notes / f"{PROJECT}-D2.md").read_text(encoding="utf-8"))
+
+    def test_infer_topics_dry_run_then_write_never_overwriting(self):
+        sha = self.git_repo()
+        self.hub.write_text(
+            "## Key decisions\n"
+            f"- D4 · 2026-01-04 · has topic · topics: auth · src: {sha}\n"
+            f"- D3 · 2026-01-03 · needs topic · src: {sha} · replaces D1\n"
+            "- D2 · 2026-01-02 · no src\n"
+            f"- ~~D1 · 2026-01-01 · old one · src: {sha}~~ · replaced by D3\n"
+            "- hand typed\n\n## Recent sessions\n- s\n", encoding="utf-8")
+        before = self.hub.read_bytes()
+        rc, out, err = self.d("export", "--infer-topics", "--dry-run")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("2 line(s) get topics", out)
+        self.assertIn(f"+ - D3 · 2026-01-03 · needs topic · topics: payments, orders · src: {sha} · replaces D1", out)
+        self.assertIn(f"+ - ~~D1 · 2026-01-01 · old one · topics: payments, orders · src: {sha}~~ · replaced by D3", out)
+        self.assertEqual(self.hub.read_bytes(), before)
+        rc, out, err = self.d("export", "--infer-topics")
+        self.assertEqual(rc, 0, err)
+        rows = {r["id"]: r for r in dec.hub_decisions(vc.read_text_exact(self.hub)[0])}
+        self.assertEqual(rows[4]["topics"], ["auth"])               # never overwritten
+        self.assertEqual(rows[3]["topics"], ["payments", "orders"])
+        self.assertEqual(rows[2]["topics"], [])                     # no src: left alone
+        self.assertEqual((rows[3]["replaces"], rows[1]["replaced_by"]), (1, 3))
+        self.assertIn("- hand typed", vc.read_text_exact(self.hub)[0])
+        self.assertIn("topics: [payments, orders]", (self.notes / f"{PROJECT}-D3.md").read_text(encoding="utf-8"))
+        rc, out, _ = self.d("export", "--infer-topics")            # again: nothing to do
+        self.assertIn("0 line(s) get topics", out)
+
+    def test_infer_topics_refuses_all_projects(self):
+        out, err = io.StringIO(), io.StringIO()
+        rc = dec.run(["export", "--infer-topics", "--all-projects"], root=self.root, out=out, err=err)
+        self.assertEqual(rc, 2)
+        self.assertIn("one project", err.getvalue())
 
 if __name__ == "__main__":
     unittest.main()

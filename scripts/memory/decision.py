@@ -49,7 +49,14 @@ if str(_HERE) not in sys.path:
 
 import vault_common as vc  # noqa: E402
 
+try:  # an older synced copy may not have topics.py: then decisions simply get no topics
+    import topics as _topics  # noqa: E402
+except ImportError:  # pragma: no cover
+    _topics = None
+
 MAX_TEXT = 300
+MAX_TOPICS = 3
+_TOPIC_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,39}$")
 _HEADING_RE = re.compile(r"^##[ \t]+Key decisions[ \t]*$", re.M | re.I)
 _NEXT_HEADING_RE = re.compile(r"^##\s+", re.M)
 _RECENT_RE = re.compile(r"^## Recent sessions", re.M)
@@ -104,6 +111,88 @@ def parse_pid(raw: str) -> int:
     return int(m.group(1))
 
 
+# --- topics ---------------------------------------------------------------------------------
+# A decision can name up to MAX_TOPICS topics (the names concepts use: orders, auth, ...).
+# They come from --topic, from the files a decision is about (--files, a --src commit, the
+# files a turn wrote), never from the wording. Stored on the hub line after the text:
+#   - D7 · 2026-12-23 · Round order totals per line · topics: orders, api · src: 1a2b3c4
+
+
+def clean_topics(raw) -> list[str]:
+    """Topic names from strings like 'orders' / 'orders, API' (lists allowed): slugged,
+    no duplicates, at most MAX_TOPICS, in the order given."""
+    out: list[str] = []
+    items = [raw] if isinstance(raw, str) else list(raw or [])
+    for item in items:
+        for piece in str(item).split(","):
+            name = _topics.slug(piece) if _topics else re.sub(r"[^a-z0-9]+", "-", piece.lower()).strip("-")[:40]
+            if name and _TOPIC_NAME_RE.match(name) and name not in out:
+                out.append(name)
+    return out[:MAX_TOPICS]
+
+
+PADDING_TOPICS = ("docs", "tests")  # the names topics.py gives docs and test files
+
+
+def _drop_padding(found: list[str]) -> list[str]:
+    """docs/tests are padding when their files are at most half of the files that map to
+    a topic: then they are left out, unless they are the only topics."""
+    real = [t for t in found if t not in PADDING_TOPICS]
+    if real and (len(found) - len(real)) * 2 <= len(found):
+        return real
+    return found
+
+
+def rank_topics(found: list[str]) -> list[str]:
+    """One topic per file (files with no topic left out) → the decision's topics: padding
+    dropped, the topic with most files first (ties in file order), at most MAX_TOPICS."""
+    found = _drop_padding(list(found))
+    return clean_topics(sorted(dict.fromkeys(found), key=lambda t: -found.count(t)))
+
+
+def turn_topic(found: list[str]) -> list[str]:
+    """Topics for a proposal from the files a turn wrote (one topic per file): the single
+    topic they agree on once padding is dropped, else none. A turn that touched two areas
+    says nothing about which one a decision is about."""
+    distinct = set(_drop_padding(list(found)))
+    return clean_topics(sorted(distinct)) if len(distinct) == 1 else []
+
+
+def topics_for_files(paths, root: Optional[pathlib.Path], project: str = "") -> list[str]:
+    """Topics of the files (absolute or project-relative, Windows paths too), ranked by
+    rank_topics. Files outside the project or with no topic add nothing."""
+    if _topics is None:
+        return []
+    found: list[str] = []
+    for raw in paths or []:
+        rel = _topics.relative_path(str(raw), str(root) if root else None, project)
+        topic = _topics.topic_for(rel) if rel else None
+        if topic:
+            found.append(topic)
+    return rank_topics(found)
+
+
+def topics_for_commit(src: Optional[str], root: Optional[pathlib.Path], project: str = "") -> list[str]:
+    """Topics of the files a commit changed (git show --name-only). No git, a bad
+    commit or no topics gives []: never an error."""
+    if not src or not _SRC_RE.match(src) or src.startswith("-"):
+        return []
+    cmd = ["git", "-C", str(root or "."), "show", "--name-only", "--pretty=format:", src, "--"]
+    names = [ln.strip() for ln in vc.run(cmd).splitlines() if ln.strip()]
+    return topics_for_files(names, None, project)
+
+
+def _parse_topics(part: str) -> Optional[list[str]]:
+    """['orders', 'api'] for a 'topics: orders, api' field, else None."""
+    if not part.startswith("topics: "):
+        return None
+    return [t.strip() for t in part[8:].split(",") if t.strip()]
+
+
+def _topics_field(topics) -> str:
+    return f" · topics: {', '.join(topics)}" if topics else ""
+
+
 def apply_decision(
     hub_text: str,
     text: str,
@@ -112,9 +201,15 @@ def apply_decision(
     src: Optional[str] = None,
     supersedes: Optional[int] = None,
     from_proposal: Optional[int] = None,
+    topics: Optional[list[str]] = None,
+    fallback_topics: Optional[list[str]] = None,
 ) -> tuple[str, str, Optional[str]]:
-    """Pure edit. Returns (new_hub_text, new_line, struck_line_or_None)."""
+    """Pure edit. Returns (new_hub_text, new_line, struck_line_or_None).
+    Topics: `topics` when given; else, on a supersede, the replaced decision's topics;
+    else `fallback_topics` (from a --src commit)."""
     text = clean_text(text)
+    given = None if topics is None else clean_topics(topics)
+    fallback = clean_topics(fallback_topics)
     if src is not None and not _SRC_RE.match(src):
         raise DecisionError(f"--src '{src}' must be a commit or ref (letters, digits, . _ / -)")
 
@@ -122,7 +217,7 @@ def apply_decision(
     if m is None:
         if supersedes is not None:
             raise DecisionError(f"D{supersedes} not found: the hub has no 'Key decisions' section")
-        new_line = _format_line(1, date, text, src, None, from_proposal)
+        new_line = _format_line(1, date, text, src, None, from_proposal, given or fallback)
         rm = _RECENT_RE.search(hub_text)
         if rm:  # never after Recent sessions: that section is rewritten every Stop
             head, tail = hub_text[: rm.start()], hub_text[rm.start():]
@@ -154,22 +249,25 @@ def apply_decision(
                 continue
             if im.group(1):
                 raise DecisionError(f"D{supersedes} is already replaced")
+            if given is None:  # keep the area of the decision it replaces
+                old = next((r for r in hub_decisions(f"## Key decisions\n{ln.strip()}\n")), None)
+                given = (old["topics"] if old else []) or None
             struck = f"- ~~{ln.strip()[2:]}~~ · replaced by D{new_id}"
             kept[i] = struck
             break
         else:
             raise DecisionError(f"D{supersedes} not found in 'Key decisions'")
 
-    new_line = _format_line(new_id, date, text, src, supersedes, from_proposal)
+    new_line = _format_line(new_id, date, text, src, supersedes, from_proposal, given or fallback)
     body = "\n" + "\n".join([new_line] + kept) + "\n" + ("\n" if has_next else "")
     return hub_text[:body_start] + body + hub_text[body_end:], new_line, struck
 
 
 def _format_line(
     n: int, date: str, text: str, src: Optional[str], replaces: Optional[int],
-    from_proposal: Optional[int] = None,
+    from_proposal: Optional[int] = None, topics: Optional[list[str]] = None,
 ) -> str:
-    line = f"- D{n} · {date} · {text}"
+    line = f"- D{n} · {date} · {text}{_topics_field(topics)}"
     if src:
         line += f" · src: {src}"
     if replaces is not None:
@@ -228,9 +326,11 @@ def hub_proposals(hub_text: str) -> list[dict]:
         hit = closed or _P_OPEN_RE.match(line)
         if hit is None:
             continue
-        session, via, asked, parts = None, None, None, []
+        session, via, asked, topics, parts = None, None, None, [], []
         for part in hit.group(3).split(" · "):
-            if part.startswith("session: "):
+            if _parse_topics(part) is not None:
+                topics = _parse_topics(part)
+            elif part.startswith("session: "):
                 session = part[9:].strip()
             elif part.startswith("via: "):
                 via = part[5:].strip()
@@ -248,6 +348,7 @@ def hub_proposals(hub_text: str) -> list[dict]:
             "session": session,
             "via": via,
             "asked": asked,
+            "topics": topics,
             "state": state,
             "confirmed_as": int(closed.group(5)) if closed and closed.group(5) else None,
         })
@@ -259,10 +360,11 @@ VIA = ("agent", "words")  # agent: the agent proposed it (any wording); words: t
 
 def apply_proposal(
     hub_text: str, text: str, *, date: str, session: Optional[str] = None,
-    via: str = "words", asked: Optional[str] = None,
+    via: str = "words", asked: Optional[str] = None, topics: Optional[list[str]] = None,
 ) -> tuple[str, str]:
     """Pure edit: add an open P line on top of '## Proposed decisions'. Returns (new_text, line)."""
     text = clean_text(text)
+    topics = clean_topics(topics)
     if session is not None and not _SESSION_RE.match(session):
         session = None
     via = via if via in VIA else "words"
@@ -270,7 +372,7 @@ def apply_proposal(
 
     def fn(kept):
         ids = [int(im.group(2)) for ln in kept if (im := _P_ID_RE.match(ln.strip()))]
-        line = f"- P{max(ids, default=0) + 1} · {date} · {text} · via: {via}"
+        line = f"- P{max(ids, default=0) + 1} · {date} · {text}{_topics_field(topics)} · via: {via}"
         if session:
             line += f" · session: {session}"
         if asked:
@@ -310,17 +412,21 @@ def close_proposal(hub_text: str, pid: int, outcome: str, *, reopen_expired: boo
 
 def confirm_proposal(
     hub_text: str, pid: int, *, date: str, text: Optional[str] = None,
-    src: Optional[str] = None, supersedes: Optional[int] = None,
+    src: Optional[str] = None, supersedes: Optional[int] = None, topics: Optional[list[str]] = None,
+    fallback_topics: Optional[list[str]] = None,
 ) -> tuple[str, str, Optional[str], str]:
-    """Pure edit: P<pid> becomes a D decision in one change.
+    """Pure edit: P<pid> becomes a D decision in one change. The proposal's topics carry
+    over unless `topics` is given (then those replace them).
     Returns (new_text, decision_line, struck_decision_or_None, struck_proposal)."""
     row = next((r for r in hub_proposals(hub_text) if r["id"] == pid), None)
     if row is None:
         raise DecisionError(f"P{pid} not found in 'Proposed decisions'")
     if row["state"] not in ("proposed", "expired"):  # an expired one can still be confirmed
         raise DecisionError(f"P{pid} is already {row['state']}")
+    keep = topics if topics is not None else (row["topics"] or None)
     new, d_line, struck = apply_decision(
-        hub_text, text or row["text"], date=date, src=src, supersedes=supersedes, from_proposal=pid
+        hub_text, text or row["text"], date=date, src=src, supersedes=supersedes, from_proposal=pid,
+        topics=keep, fallback_topics=fallback_topics,
     )
     did = int(re.match(r"-\s+D(\d+)", d_line).group(1))
     new, p_line = close_proposal(new, pid, f"confirmed as D{did}", reopen_expired=True)
@@ -400,11 +506,13 @@ def hub_decisions(hub_text: str) -> list[dict]:
         hit = struck_m or live_m
         if hit is None:
             continue
-        src, replaces, from_p, text_parts = None, None, None, []
+        src, replaces, from_p, topics, text_parts = None, None, None, [], []
         for part in hit.group(3).split(" · "):
             rep = re.fullmatch(r"replaces D(\d+)", part.strip())
             frm = re.fullmatch(r"from P(\d+)", part.strip())
-            if part.startswith("src: "):
+            if _parse_topics(part) is not None:
+                topics = _parse_topics(part)
+            elif part.startswith("src: "):
                 src = part[5:].strip()
             elif rep:
                 replaces = int(rep.group(1))
@@ -421,6 +529,7 @@ def hub_decisions(hub_text: str) -> list[dict]:
             "struck": struck_m is not None,
             "replaced_by": int(struck_m.group(4)) if struck_m and struck_m.group(4) else None,
             "from_proposal": from_p,
+            "topics": topics,
         })
     return rows
 
@@ -451,8 +560,13 @@ def render_note(project: str, row: dict) -> str:
         meta.append(f"replaced_by: D{row['replaced_by']}")
     if row.get("from_proposal") is not None:
         meta.append(f"confirmed_from: P{row['from_proposal']}")
+    if row.get("topics"):
+        meta.append(f"topics: [{', '.join(row['topics'])}]")
     meta += [f"source: {NOTE_SOURCE}", "tags: [decision, raven]"]
     body = [f"# D{n} · {text}", "", f"[[projects/{project}]]"]
+    # One link per topic: the vault graph draws decision → concept from it. The concept
+    # note may not exist yet (knowledge-extract makes it once 2 files of the topic were written).
+    body += [f"Topic: [[concepts/{project}-{t}]]" for t in row.get("topics") or []]
     if row["replaces"] is not None:
         body.append(f"Replaces [[decisions/{project}-D{row['replaces']}]]")
     if row["replaced_by"] is not None:
@@ -570,7 +684,88 @@ def _read_hub(hub: pathlib.Path) -> str:
         return hub.read_bytes().decode("cp1252", errors="replace").replace("\r\n", "\n")
 
 
+def with_topics(line: str, topics: list[str]) -> str:
+    """The D or P hub line with ' · topics: …' right after its text (live or struck)."""
+    m = re.match(r"^(-\s+(?:~~)?[DP]\d+ · \d{4}-\d{2}-\d{2} · )", line)
+    if m is None or not topics:
+        return line
+    rest = line[m.end():]
+    cut = len(rest)
+    for mark in (" · ", "~~"):
+        i = rest.find(mark)
+        if i != -1:
+            cut = min(cut, i)
+    return line[:m.end()] + rest[:cut] + _topics_field(topics) + rest[cut:]
+
+
+def infer_topics(hub_text: str, root: Optional[pathlib.Path], project: str) -> tuple[str, list[tuple[str, str]]]:
+    """Pure apart from git: topics from each line's src: commit, for lines with a src:
+    and no topics. Returns (new_hub_text, [(old_line, new_line), ...])."""
+    m = _HEADING_RE.search(hub_text or "")
+    if m is None:
+        return hub_text, []
+    nxt = _NEXT_HEADING_RE.search(hub_text, m.end())
+    end = nxt.start() if nxt else len(hub_text)
+    lines = hub_text[m.end():end].split("\n")
+    changes = []
+    for i, raw in enumerate(lines):
+        row = next(iter(hub_decisions(f"## Key decisions\n{raw.strip()}\n")), None)
+        if row is None or row["topics"] or not row["src"]:
+            continue
+        found = topics_for_commit(row["src"], root, project)
+        if not found:
+            continue
+        lead = raw[: len(raw) - len(raw.lstrip())]
+        new = lead + with_topics(raw.strip(), found)
+        changes.append((raw.strip(), new.strip()))
+        lines[i] = new
+    return hub_text[: m.end()] + "\n".join(lines) + hub_text[end:], changes
+
+
+def _infer(args, root: pathlib.Path, out, err) -> int:
+    """export --infer-topics: backfill topics from src: commits, then the notes."""
+    if args.all_projects:
+        print("decision: --infer-topics works on one project (its commits are in this repo)", file=err)
+        return 2
+    project = args.project or vc.manifest_project_name(root)
+    hub = vc.PROJECTS / f"{project}.md"
+    if not hub.is_file():
+        print(f"decision: no hub at {hub}; nothing exported", file=err)
+        return 2
+
+    def plan():
+        text, encoding, newline = vc.read_text_exact(hub)
+        new, changes = infer_topics(text, root, project)
+        return new, changes, encoding, newline
+
+    def report(changes, verb):
+        print(f"decision{verb}: {len(changes)} line(s) get topics", file=out)
+        for old, line in changes:
+            print(f"  - {old}\n  + {line}", file=out)
+
+    try:
+        if args.dry_run:
+            _, changes, _, _ = plan()
+            report(changes, " (dry run, nothing written)")
+            return 0
+        with vc.hub_lock(hub):
+            new, changes, encoding, newline = plan()
+            report(changes, "")
+            if not changes:
+                return 0
+            return commit_hub(project, hub, new, encoding, newline, [], out=out, err=err,
+                              verb="topics added in")
+    except (OSError, UnicodeDecodeError) as exc:
+        print(f"decision: cannot read the hub ({exc}); nothing written", file=err)
+        return 1
+    except vc.HubLocked as exc:
+        print(f"decision: {exc}; nothing written, try again", file=err)
+        return 1
+
+
 def _export(args, root: pathlib.Path, out, err) -> int:
+    if getattr(args, "infer_topics", False):
+        return _infer(args, root, out, err)
     if args.all_projects:
         if args.project:
             print("decision: use --project or --all-projects, not both", file=err)
@@ -717,12 +912,19 @@ def run(
         p.add_argument("--project", help="hub name (default: from .raven/manifest.json or git)")
         p.add_argument("--dry-run", action="store_true", help=dry_help)
 
+    def topic_opts(p):
+        p.add_argument("--topic", action="append", default=[], metavar="T",
+                       help="topic this decision is about (repeat, or a comma list; at most 3)")
+        p.add_argument("--files", nargs="+", default=[], metavar="PATH",
+                       help="files this decision is about; their topics are added")
+
     for name in ("add", "supersede"):
         p = sub.add_parser(name)
         if name == "supersede":
             p.add_argument("old_id", help="id to replace, e.g. D1")
         p.add_argument("text", help="the decision, one line, max 300 characters")
         p.add_argument("--src", help="commit or ref this decision came from (optional)")
+        topic_opts(p)
         common(p, "show the line, write nothing")
     p = sub.add_parser("propose", help="add an unconfirmed decision for the user to confirm or reject")
     p.add_argument("text", help="the decision as one plain sentence")
@@ -731,12 +933,14 @@ def run(
     p.add_argument("--asked", action="store_true",
                    help="you are asking the user in this reply, so the end-of-turn step does not ask again")
     p.add_argument("--session", help="session id it was seen in (optional)")
+    topic_opts(p)
     common(p)
     p = sub.add_parser("confirm", help="turn proposal P<n> into a decision")
     p.add_argument("pid", help="proposal id, e.g. P1")
     p.add_argument("--text", help="record it in these words instead")
     p.add_argument("--supersedes", help="decision this one replaces, e.g. D3")
     p.add_argument("--src", help="commit or ref (optional)")
+    topic_opts(p)
     common(p)
     p = sub.add_parser("reject", help="close proposal P<n>; it is kept, struck through, never proposed again")
     p.add_argument("pid")
@@ -748,6 +952,9 @@ def run(
     p.add_argument("--project", help="hub name (default: from .raven/manifest.json or git)")
     p.add_argument("--all-projects", action="store_true", help="every hub in projects/")
     p.add_argument("--dry-run", action="store_true", help="list the notes that would change, write nothing")
+    p.add_argument("--infer-topics", action="store_true",
+                   help="add topics from the src: commit to lines that have none (one project; "
+                        "never overwrites topics; prints each line it changes)")
     p = sub.add_parser("show", help="print full decision lines from the hub (read-only, masked)")
     p.add_argument("ids", nargs="*", help="decision ids, e.g. D3 D7")
     p.add_argument("--all", action="store_true", help="every line in the decisions section")
@@ -772,6 +979,13 @@ def run(
                 print("decision: secret redaction unavailable; nothing written", file=err)
                 return 1
             setattr(args, field, safe_text)
+
+    # Topics from --topic / --files (explicit), else from the --src commit's files.
+    args.topics = None
+    if getattr(args, "topic", None) or getattr(args, "files", None):
+        args.topics = clean_topics(list(args.topic) + topics_for_files(args.files, root, project))
+    args.src_topics = topics_for_commit(getattr(args, "src", None), root, project) \
+        if args.topics is None and getattr(args, "src", None) else []
 
     if args.dry_run:
         return _apply(args, project, hub, date, out, err)
@@ -799,7 +1013,8 @@ def _apply(args, project: str, hub: pathlib.Path, date: str, out, err) -> int:
         if args.cmd in ("add", "supersede"):
             supersedes = parse_id(args.old_id) if args.cmd == "supersede" else None
             new_text, new_line, struck = apply_decision(
-                hub_text, args.text, date=date, src=args.src, supersedes=supersedes
+                hub_text, args.text, date=date, src=args.src, supersedes=supersedes,
+                topics=args.topics, fallback_topics=args.src_topics,
             )
             lines = [new_line] + ([struck] if struck else [])
         elif args.cmd == "propose":
@@ -810,13 +1025,14 @@ def _apply(args, project: str, hub: pathlib.Path, date: str, out, err) -> int:
                 return 0
             new_text, new_line = apply_proposal(
                 hub_text, args.text, date=date, session=args.session,
-                via=args.via, asked=date if args.asked else None,
+                via=args.via, asked=date if args.asked else None, topics=args.topics,
             )
             lines = [new_line]
         elif args.cmd == "confirm":
             supersedes = parse_id(args.supersedes) if args.supersedes else None
             new_text, d_line, struck, p_line = confirm_proposal(
-                hub_text, parse_pid(args.pid), date=date, text=args.text, src=args.src, supersedes=supersedes
+                hub_text, parse_pid(args.pid), date=date, text=args.text, src=args.src, supersedes=supersedes,
+                topics=args.topics, fallback_topics=args.src_topics,
             )
             lines = [d_line] + ([struck] if struck else []) + [p_line]
         elif args.cmd == "reject":

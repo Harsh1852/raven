@@ -276,7 +276,7 @@ def add_hub_links(hub_text: str, links: list[str]) -> str:
 
 def update_hub(
     project: str, root: Optional[str], links: list[str], payload: dict, *,
-    dry_run: bool = False, out=None,
+    dry_run: bool = False, out=None, turn_topics: Optional[list[str]] = None,
 ) -> list[dict]:
     """The one hub write of the turn, under hub_lock: concept links, proposed decisions
     from what the user said (decision_capture), and marking which proposals get asked now.
@@ -295,6 +295,12 @@ def update_hub(
         sentences, state, key = cap.new_sentences(rootp, session_id, transcript)
     ask_now = (cfg["auto"] == "propose" and cfg["ask"] == "now" and bool(payload)
                and not payload.get("stop_hook_active"))
+    # Proposals get a topic from the files this turn wrote only when they agree on one
+    # (dec.turn_topic): phrase-rule proposals here, and the agent's own proposals from this
+    # turn that have none (tagged below).
+    turn_topics = dec.turn_topic(list(turn_topics or []))
+    pstate = state if key else cap._load_state(rootp)
+    since = (pstate.get(cap.PMAX_KEY) or {}).get("p")
     hub = vc.PROJECTS / f"{project}.md"
     if not links and not sentences and not hub.exists():
         if key and not dry_run:
@@ -317,18 +323,22 @@ def update_hub(
                 return []
             new = add_hub_links(text, links)
             lines: list[str] = []
+            new, tagged = cap.tag_new_proposals(new, turn_topics or [], since)
+            lines += [f"P{i}: topics from this turn's files" for i in tagged]
             if cfg["auto"] != "off":
                 try:
-                    new, lines, added, expired = cap.apply_capture(
+                    new, more, added, expired = cap.apply_capture(
                         new, sentences, mode=cfg["auto"], date=date, session_id=session_id,
-                        expire_days=cfg["expire_days"],
+                        expire_days=cfg["expire_days"], topics=turn_topics or [],
                     )
+                    lines += more
                 except RuntimeError as exc:
                     print(f"knowledge-extract: {exc}; hub not changed", file=out)
                     return []
             if ask_now:
                 ask = dec.unasked(new)
                 new = dec.mark_asked(new, [r["id"] for r in ask], date=date)
+            pstate[cap.PMAX_KEY] = {"p": cap.max_proposal_id(new), "at": date}
             if new != text:
                 if vc.snapshot_hub(hub, project) is None:
                     print(f"knowledge-extract: could not back up the hub into {vc.hub_history_dir()}; "
@@ -353,8 +363,11 @@ def update_hub(
     except UnicodeEncodeError:
         print("knowledge-extract: text the hub's encoding cannot hold; hub not changed", file=out)
         return []
-    if key:
-        cap._save_state(rootp, state)
+    if key or cap.PMAX_KEY in pstate:
+        try:
+            cap._save_state(rootp, pstate)
+        except OSError as exc:
+            print(f"knowledge-extract: could not save capture state ({exc})", file=out)
     return ask
 
 
@@ -425,8 +438,11 @@ def _turn_files(root: Optional[str], payload: dict, sp: str, out) -> Optional[tu
 def concepts(
     project: str, root: Optional[str], *, session_project: Optional[str] = None,
     dry_run: bool = False, out=None, payload: Optional[dict] = None,
+    topics_out: Optional[list] = None,
 ) -> tuple[int, list[str]]:
-    """Concept notes for the files this turn wrote. Returns (notes written, hub links)."""
+    """Concept notes for the files this turn wrote. Returns (notes written, hub links).
+    When topics_out is given, the topic of each such file is appended to it (one entry
+    per file; files with no topic are not in entry_files)."""
     out = out or sys.stdout
     sp = session_project or project
     from_transcript = None if dry_run else _turn_files(root, payload or {}, sp, out)
@@ -449,6 +465,8 @@ def concepts(
             print(f"knowledge-extract: no project files in the newest entry of {newest.name}", file=out)
             return 0, []
 
+    if topics_out is not None:
+        topics_out.extend(t for t, files in entry_files.items() for _ in files)
     written, links = 0, []
     for plan in plan_concepts(project, root, entry_files, session_project=sp):
         topic, path = plan["topic"], plan["path"]
@@ -485,9 +503,11 @@ def turn(
 ) -> tuple[int, list[dict]]:
     """End of a turn: concepts, then the one hub write. Returns (concept notes written,
     proposals to ask about now)."""
+    turn_topics: list[str] = []
     written, links = concepts(project, root, session_project=session_project, dry_run=dry_run, out=out,
-                              payload=payload)
-    ask = update_hub(project, root, links, payload or {}, dry_run=dry_run, out=out)
+                              payload=payload, topics_out=turn_topics)
+    ask = update_hub(project, root, links, payload or {}, dry_run=dry_run, out=out,
+                     turn_topics=turn_topics)
     return written, ask
 
 
