@@ -5,15 +5,17 @@ A small, stable list of things the agent can do with project memory. A verb mark
 | Verb | Status | How |
 |---|---|---|
 | remember | built | `python3 scripts/memory/decision.py add "<text>" [--src <commit>] [--topic T] [--files PATH …]` |
-| supersede | built | `python3 scripts/memory/decision.py supersede D<n> "<text>" [--src <commit>] [--topic T] [--files PATH …]` |
+| supersede | built | `python3 scripts/memory/decision.py supersede D<n>[,D<m>…] "<text>" [--src <commit>] [--topic T] [--files PATH …]` |
 | recall | built | `python3 scripts/memory/memory-search.py "<words>" [--limit N] [--any] [--project P] [--all-projects]` |
-| confirm | built | `python3 scripts/memory/decision.py confirm P<n> [--text "<words>"] [--supersedes D<n>] [--src <commit>] [--topic T] [--files PATH …]` |
+| confirm | built | `python3 scripts/memory/decision.py confirm P<n> [--text "<words>"] [--supersedes D<n>[,D<m>…]] [--src <commit>] [--topic T] [--files PATH …]` |
 | reject | built | `python3 scripts/memory/decision.py reject P<n>` |
 | propose | built | `python3 scripts/memory/decision.py propose "<text>" [--asked] [--via agent\|words] [--topic T] [--files PATH …]` (the agent, when it hears a decision) |
 | expire | built | `python3 scripts/memory/decision.py expire [--days N]` (the capture also does this every turn) |
 | export | built | `python3 scripts/memory/decision.py export [--project P \| --all-projects] [--dry-run]`; `export --infer-topics [--dry-run]` backfills topics (see "Topics") |
 | show | built | `python3 scripts/memory/decision.py show D<n> [D<m> …] \| --all [--project P]` (read-only: full hub lines, replaced ones too, secrets masked; exit 2 for an unknown id) |
 | related | built | `python3 scripts/memory/memory-search.py --related <path\|topic> [--project P] [--all] [--limit N]` (read-only: what is recorded about a file or area; see "Related") |
+| question | built | `python3 scripts/memory/decision.py question "<text>"` (an open question; see "Open questions") |
+| answer | built | `python3 scripts/memory/decision.py answer Q<n> [--decision "<text>"] [--src <commit>] [--topic T] [--files PATH …]` |
 | delta | planned, not built, not yet defined | |
 
 ## Rules
@@ -22,6 +24,7 @@ A small, stable list of things the agent can do with project memory. A verb mark
 - Decisions you state are *proposed* (by the agent, or by the phrase rules at the end of the turn) and you are asked once (see "Proposed decisions"). A proposal is not a decision: it never reaches `## Key decisions` without your yes.
 - The agent may **suggest**: if it notices decisions nobody recorded, it lists them and asks. It records only after the user says yes, never silently. The card's rule line says so. This is an instruction to the agent, not something the script can enforce.
 - Add `--dry-run` to see the line without writing it. Add `--project <name>` to pick a hub other than the current repo's.
+- **Which project:** every script finds the project root the same way, wherever the shell is inside the project: `CLAUDE_PROJECT_DIR`, else the git top folder of the current folder, else the nearest folder above with `.raven/manifest.json`, else the current folder. The name then comes from that root's `.raven/manifest.json` (`project`), else its git remote, else its folder name. So running `decision.py` from `src/` no longer files decisions under a project called `src`. A relative path given in a subfolder (`--files helpers.py`, `--related helpers.py` from `src/orders/`) is read from that subfolder.
 
 ## Where a decision is stored
 
@@ -33,7 +36,7 @@ One line under `## Key decisions` in `~/RavenVault/projects/<project>.md`, newes
 
 - `topics:` is written only when the decision has topics (see "Topics"). It always comes right after the text; the other fields are read by their prefix, so their order does not matter to the readers.
 - `src:` is written only if you pass `--src`. The text is one line, up to 300 characters; a `·` inside it becomes `;`.
-- `supersede` strikes the old line and keeps it, and the new line says `replaces D<n>`:
+- `supersede` strikes the old line and keeps it, and the new line says `replaces D<n>`. One change that replaces several decisions is one line: `supersede D1,D2 "<text>"` (or `confirm P<n> --supersedes D1,D2`) strikes each in the same hub write, and the new line says `replaces D1, D2`. Its note links each old decision (`Replaces [[…-D1]]`, `Replaces [[…-D2]]`), so the graph draws one edge per replaced decision. Without `--topic`, it keeps the topics of the decisions it replaces (at most 3). If any id is unknown or already replaced, nothing is written:
 
   ```
   - ~~D1 · 2026-12-10 · chose A because B~~ · replaced by D3
@@ -41,6 +44,10 @@ One line under `## Key decisions` in `~/RavenVault/projects/<project>.md`, newes
 
 - Nothing is deleted. Replaced lines stay in the hub but are hidden from the memory card.
 - Ids only go up: a new decision gets the highest id in the section plus one, struck lines included.
+
+### Open questions
+
+`decision.py question "<text>"` adds `- [ ] Q<n> · <date> · <text>` at the end of `## Open questions` (the section is created before `## Key decisions` if missing). An open question with the same text is not added twice. The card lists open questions; answered ones are hidden. `decision.py answer Q<n>` marks it `- [x] Q<n> · … · answered <date>`; with `--decision "<text>"` the answer is also recorded as the next decision in the same hub write, and the question line ends `· D<n>`. Hand-typed `- [ ]` lines without a `Q<n>` id keep working on the card; `answer` only takes Q ids. Same lock, backup, masking and atomic write as the other verbs. The card's rule: an open question the user raises is asked about first, like a decision, then recorded with `question`.
 
 ### Topics
 
@@ -228,6 +235,7 @@ Concepts are the topic areas a project's sessions work in. They are written auto
 
 - **Project name:** the hub and concept notes use `.raven/manifest.json`'s project (else the git remote), like the card and `decision.py`; session notes are looked up under `obsidian-log`'s name (the git remote).
 - **Input:** only the `### Top files` list of the newest entry in `sessions/<date>-<project>.md` (the files the session wrote). The git status block, the commit line and skills are not read. The session note must be named exactly `<date>-<project>.md`.
+- **Hook turns also read git:** at the end of a turn (with a transcript), the files git sees as changed since the last end of turn are added to the turn's Write/Edit files: working-tree changes and untracked files from `git status --porcelain` whose modification time is new, and files in commits made since the HEAD recorded then. An agent that edits through Bash (`python -c`, `sed`) gets concepts too. Each file counts once per change; the state is kept per session in `.raven/memory/capture-state.json`. On a session's first turn, dirty files older than the session (its transcript's first timestamp) are not counted. Ignore rules are the same (`.raven/`, `.claude/`, `node_modules/`, …). No git, or more than 2,000 changed paths: only the tool calls count. Session notes (`obsidian-log`'s `### Top files`) still list Write/Edit files only, so `--related`'s sessions line does not see Bash edits yet.
 - **Paths** are made relative to the project root (`CLAUDE_PROJECT_DIR`, else the git top folder, else the current folder; case-insensitive for Windows paths). A path outside the project is dropped, so folders above it never become topics. Tool and memory files are skipped: `.raven/`, `.claude/`, `.git/`, `node_modules/`, build output, `CLAUDE.md`, `AGENTS.md`, lock files.
 - **Topic** (`scripts/memory/topics.py`): a keyword in the path, matched as a whole token (`login`/`oauth`/`jwt` → `auth`, `migrations`/`.sql` → `database`, `routes`/`controllers` → `api`, `pages`/`.tsx` → `ui`, `billing`/`stripe` → `payments`, `docker`/`terraform` → `deploy`, `.github/workflows` → `ci`, `queue`/`cron` → `pipelines`, `docs`/`README` → `docs`, test files → their subject or `tests`); otherwise the first folder that is not generic (`src`, `lib`, `app`, `utils`, ... are skipped), so `src/orders/totals.py` → `orders`. Files with neither get no topic.
 - **When:** a topic becomes a concept once 2 different files of it were written (`MIN_FILES`), counting this project's earlier session notes too. Until then it prints `needs 2`.
@@ -241,7 +249,7 @@ Concepts are the topic areas a project's sessions work in. They are written auto
 The vault graph (`scripts/dashboard/graph.py`, shown on the dashboard) is built from the notes in `~/RavenVault` each time. Agents do not read it, and memory search does not use it. It reads the hubs and writes nothing to them.
 
 - **Decisions:** decision nodes come only from note files in `~/RavenVault/decisions/*.md` (same as main), linked by the wikilinks inside them. The graph does not parse hub lines itself; it shows them through the notes `decision.py` writes (see "The decision note").
-- **Broken links:** `python3 scripts/dashboard/graph.py --check-links` prints links whose target note does not exist (checked on disk, so old sessions outside the 30-day window are not reported). It writes nothing and always exits 0. The JSON export carries the same list as `dangling`.
+- **Broken links:** `python3 scripts/dashboard/graph.py --check-links` prints links whose target note does not exist (checked on disk, so old sessions outside the 30-day window are not reported). It writes nothing and always exits 0. The JSON export carries the same list as `dangling`. A decision's topic link to `concepts/<project>-<topic>` whose concept note is not written yet is not broken: the concept appears once 2 files of the topic were written. Such links are listed apart as `pending concepts: N` (JSON: `pending_concepts`); the graph still shows the stub node.
 
 ## Not covered
 

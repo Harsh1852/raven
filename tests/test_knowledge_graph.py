@@ -163,6 +163,53 @@ class TestDecisionGraph(unittest.TestCase):
         self.assertIn(("decisions/wardrobe-D1", "concepts/wardrobe-orders", "wikilink"), self._keys(g))
         self.assertIn(("decisions/wardrobe-D1", "projects/wardrobe", "wikilink"), self._keys(g))
 
+    def test_topic_links_to_unwritten_concepts_are_pending_not_broken(self):
+        sys.path.insert(0, str(ROOT / "scripts" / "memory"))
+        import decision as dec
+        hub = "---\ntype: project\nname: wardrobe\n---\n# w\n"
+        row = dict(id=1, date="2026-12-23", text="round per line", src=None, replaces=None,
+                   struck=False, replaced_by=None, from_proposal=None, topics=["orders", "api"])
+        with tempfile.TemporaryDirectory() as td:
+            vault = self._vault(td, hub)
+            (vault / "decisions" / "wardrobe-D1.md").write_text(
+                dec.render_note("wardrobe", row) + "\nSee [[concepts/nowhere]]\n", encoding="utf-8")
+            g = self._build(vault)
+        self.assertEqual([r["target"] for r in g["dangling"]], ["concepts/nowhere"])   # real ones stay
+        self.assertEqual(sorted(r["target"] for r in g["pending_concepts"]),
+                         ["concepts/wardrobe-api", "concepts/wardrobe-orders"])
+        self.assertIn("concepts/wardrobe-orders", {n["id"] for n in g["nodes"]})       # stub kept
+        text = knowledge_graph.format_dangling(g)
+        self.assertIn("1 broken link(s)", text)
+        self.assertIn("pending concepts: 2 decision topic link(s) to 2 concept note(s) not written yet", text)
+        self.assertNotIn("-> [[concepts/wardrobe-orders]]", text)
+
+    def test_only_pending_concepts_means_no_broken_links(self):
+        sys.path.insert(0, str(ROOT / "scripts" / "memory"))
+        import decision as dec
+        row = dict(id=1, date="2026-12-23", text="x", src=None, replaces=None, struck=False,
+                   replaced_by=None, from_proposal=None, topics=["orders"])
+        with tempfile.TemporaryDirectory() as td:
+            vault = self._vault(td, "---\ntype: project\nname: wardrobe\n---\n# w\n")
+            (vault / "decisions" / "wardrobe-D1.md").write_text(dec.render_note("wardrobe", row), encoding="utf-8")
+            g = self._build(vault)
+        self.assertEqual(g["dangling"], [])
+        self.assertTrue(knowledge_graph.format_dangling(g).startswith("No broken links."))
+
+    def test_a_decision_replacing_two_gives_two_edges(self):
+        sys.path.insert(0, str(ROOT / "scripts" / "memory"))
+        import decision as dec
+        hub_text = ("## Key decisions\n- D3 · 2026-12-23 · one rule · replaces D1, D2\n"
+                    "- ~~D2 · 2026-12-22 · b~~ · replaced by D3\n- ~~D1 · 2026-12-21 · a~~ · replaced by D3\n")
+        with tempfile.TemporaryDirectory() as td:
+            vault = self._vault(td, "---\ntype: project\nname: wardrobe\n---\n# w\n")
+            for row in dec.hub_decisions(hub_text):
+                (vault / "decisions" / f"wardrobe-D{row['id']}.md").write_text(
+                    dec.render_note("wardrobe", row), encoding="utf-8")
+            g = self._build(vault)
+        keys = self._keys(g)
+        self.assertIn(("decisions/wardrobe-D3", "decisions/wardrobe-D1", "wikilink"), keys)
+        self.assertIn(("decisions/wardrobe-D3", "decisions/wardrobe-D2", "wikilink"), keys)
+
     def test_hub_decision_lines_make_no_nodes(self):
         # As on main: "## Key decisions" lines feed the memory card, not the graph.
         with tempfile.TemporaryDirectory() as td:

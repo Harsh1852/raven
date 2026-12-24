@@ -114,7 +114,8 @@ class TestMemoryCard(unittest.TestCase):
         self.assertNotIn("superseded", text)
         rules = text[text.index("## Agent rules"):].rstrip()
         # about 1,250 before H0; the path adds its length; H3's related check adds about 210
-        self.assertLess(len(rules) - len(here), 1100)
+        # + the open-questions clause and --supersedes D<n>[,D<m>] (branch fixes)
+        self.assertLess(len(rules) - len(here), 1230)
         # the Scripts line comes before the first rule that names a script
         self.assertLess(rules.index("Run each script"), rules.index("decision.py show"))
 
@@ -358,7 +359,7 @@ class TestCardTiersH0(unittest.TestCase):
         self.assertEqual(card.block("Open decisions"), ["- (none)"])
         self.assertEqual(card.block("Open questions"), ["- (none)"])
         here = (ROOT / "scripts" / "memory").resolve().as_posix()
-        self.assertLess(len(card.text) - len(here), 1320)  # without the path; pre-H0 ~1,470
+        self.assertLess(len(card.text) - len(here), 1450)  # without the path; pre-H0 ~1,470
 
     def test_five_short_all_in_full(self):
         ranked = dated(5, lambda i: f"use tool {i}")
@@ -472,7 +473,8 @@ class TestCardTiersH0(unittest.TestCase):
         self.check(live, card, budget=D_BUDGET + Q_BUDGET)
         self.assertNotIn("~~", card.text)
         self.assertNotIn("D100", card.text)
-        self.assertNotIn("answered", card.text)
+        self.assertNotIn("[x] answered", card.text)
+        self.assertNotIn("- [ ] [x]", card.text)
 
     def test_more_than_forty_bullets_are_all_read(self):
         struck = [f"~~D{i} · 2019-01-01 · old~~ · replaced by D1" for i in range(200, 260)]
@@ -620,8 +622,8 @@ class TestCardTiersH0(unittest.TestCase):
     def test_rules_size_with_and_without_the_related_part(self):
         here = vc._card_scripts_dir()
         on, off = self._rules(), self._rules(settings='{"related": "off"}')
-        self.assertLess(len(off) - len(here), 850)
-        self.assertLess(len(on) - len(here), 1100)
+        self.assertLess(len(off) - len(here), 980)
+        self.assertLess(len(on) - len(here), 1230)
         self.assertLess(len(on) - len(off), 260)
 
     # ── settings ──

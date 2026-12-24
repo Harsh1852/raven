@@ -14,7 +14,21 @@ from datetime import datetime
 from typing import Optional, Dict, Any
 
 PRICING_FILE = pathlib.Path(__file__).parent / "model-pricing.json"
-_ROOT = pathlib.Path(os.environ.get("CLAUDE_PROJECT_DIR") or pathlib.Path.cwd()).resolve()
+def _project_root() -> pathlib.Path:
+    """CLAUDE_PROJECT_DIR, else the nearest folder up from cwd with .git, else the nearest
+    with .raven/manifest.json, else cwd. Never the shell's subfolder (src/.raven/)."""
+    env = os.environ.get("CLAUDE_PROJECT_DIR")
+    if env:
+        return pathlib.Path(env).resolve()
+    d = pathlib.Path.cwd().resolve()
+    for marker in (".git", ".raven/manifest.json"):
+        for candidate in (d, *d.parents):
+            if (candidate / marker).exists():
+                return candidate
+    return d
+
+
+_ROOT = _project_root()
 RAVEN_DIR = _ROOT / ".raven"
 VAULT_DIR = pathlib.Path.home() / "RavenVault"
 AUDIT_DIR = RAVEN_DIR / "audit"
@@ -336,12 +350,13 @@ def _resolve_project_name() -> str:
             ["git", "remote", "get-url", "origin"],
             stderr=subprocess.DEVNULL,
             text=True,
+            cwd=str(_ROOT),
         ).strip()
         if remote:
             return remote.rstrip("/").split("/")[-1].replace(".git", "")
     except Exception:
         pass
-    return pathlib.Path.cwd().name
+    return _ROOT.name
 
 
 def _bump_sessions(container: Dict[str, Any], session_id: str) -> None:

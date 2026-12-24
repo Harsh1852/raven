@@ -221,6 +221,10 @@ def build_graph(project_filter: str | None = None, session_days: int | None = 30
     nodes: dict[str, dict] = {}
     edges: list[dict] = []
     link_refs: list[tuple[str, str]] = []  # (source note, [[target]]) as written, for the broken-link check
+    # A decision note links each of its topics to concepts/<project>-<topic>. That note is
+    # written only once 2 files of the topic were written, so such links are "pending",
+    # not broken.
+    topic_links: set[tuple[str, str]] = set()
 
     def add_node(
         nid: str,
@@ -290,6 +294,10 @@ def build_graph(project_filter: str | None = None, session_days: int | None = 30
                     if not proj and project_filter not in path.stem and project_filter not in text[:500]:
                         continue
             ntype_final = meta.get("type") or ntype
+            if ntype_final == "decision" and meta.get("topics") and meta.get("project"):
+                for t in meta["topics"].strip("[]").split(","):
+                    if t.strip():
+                        topic_links.add((rel_id, f"concepts/{meta['project'].strip()}-{t.strip()}"))
             tags = []
             if "tags" in meta:
                 raw = meta["tags"].strip("[]")
@@ -332,13 +340,15 @@ def build_graph(project_filter: str | None = None, session_days: int | None = 30
 
     # Links whose target note does not exist on disk (checked against the vault, not the graph).
     dangling: list[dict] = []
+    pending: list[dict] = []
     seen_refs: set[tuple[str, str]] = set()
     for source, target in link_refs:
         if (source, target) in seen_refs:
             continue
         seen_refs.add((source, target))
         if not _link_target_exists(target):
-            dangling.append({"source": source, "target": target})
+            row = {"source": source, "target": target}
+            (pending if (source, target) in topic_links else dangling).append(row)
 
     # Local clones that never got a RavenVault hub still appear as project nodes.
     if not project_filter:
@@ -383,16 +393,24 @@ def build_graph(project_filter: str | None = None, session_days: int | None = 30
         "nodes": node_list,
         "edges": edges,
         "dangling": dangling,
+        "pending_concepts": pending,
     }
 
 
 def format_dangling(graph: dict) -> str:
     """Plain-text broken-link report. Informational only."""
     rows = graph.get("dangling") or []
-    if not rows:
-        return "No broken links."
-    lines = [f"{len(rows)} broken link(s): the target note does not exist"]
-    lines += [f"  {r['source']} -> [[{r['target']}]]" for r in rows]
+    pending = graph.get("pending_concepts") or []
+    if rows:
+        lines = [f"{len(rows)} broken link(s): the target note does not exist"]
+        lines += [f"  {r['source']} -> [[{r['target']}]]" for r in rows]
+    else:
+        lines = ["No broken links."]
+    if pending:
+        topics = sorted({r["target"] for r in pending})
+        lines.append(f"pending concepts: {len(pending)} decision topic link(s) to {len(topics)} concept "
+                     f"note(s) not written yet (knowledge-extract writes one once 2 files of a topic "
+                     f"were written): {', '.join(t.split('/', 1)[1] for t in topics)}")
     return "\n".join(lines)
 
 

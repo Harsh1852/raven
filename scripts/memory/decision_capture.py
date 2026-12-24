@@ -390,7 +390,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     ap.add_argument("--project")
     ap.add_argument("--session", default="manual")
     args = ap.parse_args(argv)
-    root = pathlib.Path(os.environ.get("CLAUDE_PROJECT_DIR") or ".").resolve()
+    root = vc.project_root()
     project = args.project or vc.manifest_project_name(root)
     print(capture(root, project=project, session_id=args.session, transcript=pathlib.Path(args.transcript)))
     return 0

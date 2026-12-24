@@ -4,7 +4,9 @@
 Rule-based: no model call, no network. Run it only when the user asks.
 
   decision.py add "chose X because Y" [--src COMMIT] [--project P] [--dry-run]
-  decision.py supersede D1 "chose Z because W" [--src COMMIT] [--project P] [--dry-run]
+  decision.py supersede D1[,D2] "chose Z because W" [--src COMMIT] [--project P] [--dry-run]
+  decision.py question "<an open question>"            (under ## Open questions, as Q<n>)
+  decision.py answer Q2 [--decision "<the answer>"]    (marks it answered; --decision records a D too)
   decision.py export [--project P | --all-projects] [--dry-run]
   decision.py show D3 [D1 ...] | --all [--project P]   (read-only)
 
@@ -104,6 +106,14 @@ def parse_id(raw: str) -> int:
     return int(m.group(1))
 
 
+def parse_ids(raw: str) -> list[int]:
+    """'D1', 'D1,D2' or 'D1, d2' → [1, 2] (duplicates dropped, order kept)."""
+    parts = [x for x in re.split(r"[,\s]+", (raw or "").strip()) if x]
+    if not parts:
+        raise DecisionError(f"'{raw}' is not a decision id (expected D1, or D1,D2)")
+    return list(dict.fromkeys(parse_id(x) for x in parts))
+
+
 def parse_pid(raw: str) -> int:
     m = re.fullmatch(r"[Pp](\d+)", (raw or "").strip())
     if not m:
@@ -165,7 +175,8 @@ def topics_for_files(paths, root: Optional[pathlib.Path], project: str = "") -> 
         return []
     found: list[str] = []
     for raw in paths or []:
-        rel = _topics.relative_path(str(raw), str(root) if root else None, project)
+        raw = vc.from_shell(str(raw), root)
+        rel = _topics.relative_path(raw, str(root) if root else None, project)
         topic = _topics.topic_for(rel) if rel else None
         if topic:
             found.append(topic)
@@ -199,14 +210,19 @@ def apply_decision(
     *,
     date: str,
     src: Optional[str] = None,
-    supersedes: Optional[int] = None,
+    supersedes=None,
     from_proposal: Optional[int] = None,
     topics: Optional[list[str]] = None,
     fallback_topics: Optional[list[str]] = None,
 ) -> tuple[str, str, Optional[str]]:
-    """Pure edit. Returns (new_hub_text, new_line, struck_line_or_None).
-    Topics: `topics` when given; else, on a supersede, the replaced decision's topics;
+    """Pure edit. Returns (new_hub_text, new_line, struck_lines_or_None); several struck
+    lines are joined with newlines. `supersedes` is one id or a list: every one is struck
+    with 'replaced by D<new>' in this one edit, and the new line says 'replaces D1, D2'.
+    Topics: `topics` when given; else, on a supersede, the replaced decisions' topics;
     else `fallback_topics` (from a --src commit)."""
+    if isinstance(supersedes, int):
+        supersedes = [supersedes]
+    supersedes = list(dict.fromkeys(supersedes or [])) or None
     text = clean_text(text)
     given = None if topics is None else clean_topics(topics)
     fallback = clean_topics(fallback_topics)
@@ -215,8 +231,8 @@ def apply_decision(
 
     m = _HEADING_RE.search(hub_text)
     if m is None:
-        if supersedes is not None:
-            raise DecisionError(f"D{supersedes} not found: the hub has no 'Key decisions' section")
+        if supersedes:
+            raise DecisionError(f"D{supersedes[0]} not found: the hub has no 'Key decisions' section")
         new_line = _format_line(1, date, text, src, None, from_proposal, given or fallback)
         rm = _RECENT_RE.search(hub_text)
         if rm:  # never after Recent sessions: that section is rewritten every Stop
@@ -241,22 +257,25 @@ def apply_decision(
     ids = [int(im.group(2)) for ln in kept if (im := _ID_RE.match(ln.strip()))]
     new_id = max(ids, default=0) + 1
 
-    struck: Optional[str] = None
-    if supersedes is not None:
+    struck_lines: list[str] = []
+    inherited: list[str] = []
+    for old_id in supersedes or []:
         for i, ln in enumerate(kept):
             im = _ID_RE.match(ln.strip())
-            if not im or int(im.group(2)) != supersedes:
+            if not im or int(im.group(2)) != old_id:
                 continue
             if im.group(1):
-                raise DecisionError(f"D{supersedes} is already replaced")
-            if given is None:  # keep the area of the decision it replaces
-                old = next((r for r in hub_decisions(f"## Key decisions\n{ln.strip()}\n")), None)
-                given = (old["topics"] if old else []) or None
-            struck = f"- ~~{ln.strip()[2:]}~~ · replaced by D{new_id}"
-            kept[i] = struck
+                raise DecisionError(f"D{old_id} is already replaced")
+            old = next((r for r in hub_decisions(f"## Key decisions\n{ln.strip()}\n")), None)
+            inherited += (old["topics"] if old else [])
+            kept[i] = f"- ~~{ln.strip()[2:]}~~ · replaced by D{new_id}"
+            struck_lines.append(kept[i])
             break
         else:
-            raise DecisionError(f"D{supersedes} not found in 'Key decisions'")
+            raise DecisionError(f"D{old_id} not found in 'Key decisions'")
+    if given is None and inherited:  # keep the area of the decisions it replaces
+        given = clean_topics(inherited)
+    struck = "\n".join(struck_lines) or None
 
     new_line = _format_line(new_id, date, text, src, supersedes, from_proposal, given or fallback)
     body = "\n" + "\n".join([new_line] + kept) + "\n" + ("\n" if has_next else "")
@@ -264,14 +283,16 @@ def apply_decision(
 
 
 def _format_line(
-    n: int, date: str, text: str, src: Optional[str], replaces: Optional[int],
+    n: int, date: str, text: str, src: Optional[str], replaces,
     from_proposal: Optional[int] = None, topics: Optional[list[str]] = None,
 ) -> str:
+    if isinstance(replaces, int):
+        replaces = [replaces]
     line = f"- D{n} · {date} · {text}{_topics_field(topics)}"
     if src:
         line += f" · src: {src}"
-    if replaces is not None:
-        line += f" · replaces D{replaces}"
+    if replaces:
+        line += " · replaces " + ", ".join(f"D{r}" for r in replaces)
     if from_proposal is not None:
         line += f" · from P{from_proposal}"
     return line
@@ -442,6 +463,123 @@ def expire_proposals(hub_text: str, *, today: str, days: int = DEFAULT_EXPIRE_DA
     return hub_text, old
 
 
+# --- open questions (pure edits) ---------------------------------------------------------
+# Under '## Open questions' (the card shows them; answered [x] ones are hidden):
+#   - [ ] Q3 · 2026-12-23 · Do refunds go to store credit or the card?
+#   - [x] Q2 · 2026-12-20 · Which carrier for EU? · answered 2026-12-22 · D9
+# Hand-typed '- [ ] …' lines without a Q id stay as they are; `answer` only takes Q ids.
+_Q_HEADING_RE = re.compile(r"^##[ \t]+Open questions[ \t]*$", re.M | re.I)
+Q_HEADING = "## Open questions"
+_Q_LINE_RE = re.compile(r"^-\s+\[([ xX])\]\s+Q(\d+) · (\d{4}-\d{2}-\d{2}) · (.+)$")
+_KEY_HEADING_ANY_RE = re.compile(r"^##[ \t]+(Key decisions|Decisions)[ \t]*$", re.M | re.I)
+
+
+def parse_qid(raw: str) -> int:
+    m = re.fullmatch(r"[Qq](\d+)", (raw or "").strip())
+    if not m:
+        raise DecisionError(f"'{raw}' is not a question id (expected Q1, Q2, ...)")
+    return int(m.group(1))
+
+
+def _edit_questions(hub_text: str, fn) -> str:
+    """Hub text with the lines of '## Open questions' replaced by fn(lines). A missing
+    section is created before 'Key decisions' (else before 'Recent sessions', else at the end)."""
+    m = _Q_HEADING_RE.search(hub_text)
+    if m is None:
+        block = Q_HEADING + "\n" + "\n".join(fn([])) + "\n\n"
+        anchor = _KEY_HEADING_ANY_RE.search(hub_text) or _RECENT_RE.search(hub_text)
+        if anchor is None:
+            return hub_text.rstrip() + ("\n\n" if hub_text.strip() else "") + block.rstrip() + "\n"
+        return hub_text[: anchor.start()] + block + hub_text[anchor.start():]
+    start = m.end()
+    nxt = _NEXT_HEADING_RE.search(hub_text, start)
+    end = nxt.start() if nxt else len(hub_text)
+    kept = [
+        ln for ln in hub_text[start:end].split("\n")
+        if not (ln.strip().startswith("- ") and vc._is_placeholder(ln.strip()[2:]))
+    ]
+    while kept and not kept[0].strip():
+        kept.pop(0)
+    while kept and not kept[-1].strip():
+        kept.pop()
+    body = "\n" + "\n".join(fn(kept)) + "\n" + ("\n" if nxt else "")
+    return hub_text[:start] + body + hub_text[end:]
+
+
+def hub_questions(hub_text: str) -> list[dict]:
+    """Q lines under '## Open questions', in hub order. Read-only.
+    Each row: id, date, text, answered, answered_on, decision (D id or None)."""
+    m = _Q_HEADING_RE.search(hub_text or "")
+    if m is None:
+        return []
+    nxt = _NEXT_HEADING_RE.search(hub_text, m.end())
+    rows = []
+    for raw in hub_text[m.end(): nxt.start() if nxt else len(hub_text)].split("\n"):
+        qm = _Q_LINE_RE.match(raw.strip())
+        if qm is None:
+            continue
+        parts, answered_on, decision = [], None, None
+        for part in qm.group(4).split(" · "):
+            am = re.fullmatch(r"answered (\d{4}-\d{2}-\d{2})", part.strip())
+            dm = re.fullmatch(r"D(\d+)", part.strip())
+            if am:
+                answered_on = am.group(1)
+            elif dm and answered_on:
+                decision = int(dm.group(1))
+            else:
+                parts.append(part.strip())
+        rows.append({"id": int(qm.group(2)), "date": qm.group(3), "text": " · ".join(parts),
+                     "answered": qm.group(1) != " ", "answered_on": answered_on, "decision": decision})
+    return rows
+
+
+def apply_question(hub_text: str, text: str, *, date: str) -> tuple[str, str]:
+    """Pure edit: add '- [ ] Q<n> · <date> · <text>' at the end of '## Open questions'.
+    Returns (new_text, line). An open question with the same text is not added twice."""
+    text = clean_text(text)
+    for r in hub_questions(hub_text):
+        if not r["answered"] and norm(r["text"]) == norm(text):
+            raise DecisionError(f"already open as Q{r['id']}")
+    ids = [r["id"] for r in hub_questions(hub_text)]
+    line = f"- [ ] Q{max(ids, default=0) + 1} · {date} · {text}"
+    return _edit_questions(hub_text, lambda kept: kept + [line]), line
+
+
+def answer_question(
+    hub_text: str, qid: int, *, date: str, decision_text: Optional[str] = None,
+    src: Optional[str] = None, topics: Optional[list[str]] = None,
+    fallback_topics: Optional[list[str]] = None,
+) -> tuple[str, list[str]]:
+    """Pure edit: Q<qid> becomes '[x] … · answered <date>'; with decision_text the answer
+    is also recorded as the next D in the same edit ('· D<n>' on the question line).
+    Returns (new_text, changed lines)."""
+    row = next((r for r in hub_questions(hub_text) if r["id"] == qid), None)
+    if row is None:
+        raise DecisionError(f"Q{qid} not found in 'Open questions'")
+    if row["answered"]:
+        raise DecisionError(f"Q{qid} is already answered")
+    lines: list[str] = []
+    did = None
+    if decision_text:
+        hub_text, d_line, _ = apply_decision(hub_text, decision_text, date=date, src=src,
+                                             topics=topics, fallback_topics=fallback_topics)
+        did = int(re.match(r"-\s+D(\d+)", d_line).group(1))
+        lines.append(d_line)
+    done = {}
+
+    def fn(kept):
+        for i, ln in enumerate(kept):
+            qm = _Q_LINE_RE.match(ln.strip())
+            if qm and int(qm.group(2)) == qid:
+                body = ln.strip()[len("- [ ] "):]
+                kept[i] = done["line"] = (f"- [x] {body} · answered {date}" + (f" · D{did}" if did else ""))
+                return kept
+        raise DecisionError(f"Q{qid} not found in 'Open questions'")
+
+    hub_text = _edit_questions(hub_text, fn)
+    return hub_text, [done["line"]] + lines
+
+
 def norm(text: str) -> str:
     """For duplicate checks: lower case, letters and digits only."""
     return " ".join(re.sub(r"[^a-z0-9]+", " ", (text or "").lower()).split())
@@ -507,15 +645,17 @@ def hub_decisions(hub_text: str) -> list[dict]:
         if hit is None:
             continue
         src, replaces, from_p, topics, text_parts = None, None, None, [], []
+        replaces_all: list[int] = []
         for part in hit.group(3).split(" · "):
-            rep = re.fullmatch(r"replaces D(\d+)", part.strip())
+            rep = re.fullmatch(r"replaces (D\d+(?:,\s*D\d+)*)", part.strip())
             frm = re.fullmatch(r"from P(\d+)", part.strip())
             if _parse_topics(part) is not None:
                 topics = _parse_topics(part)
             elif part.startswith("src: "):
                 src = part[5:].strip()
             elif rep:
-                replaces = int(rep.group(1))
+                replaces_all = [int(x) for x in re.findall(r"D(\d+)", rep.group(1))]
+                replaces = replaces_all[0]
             elif frm:
                 from_p = int(frm.group(1))
             else:
@@ -525,7 +665,8 @@ def hub_decisions(hub_text: str) -> list[dict]:
             "date": hit.group(2),
             "text": " · ".join(text_parts),
             "src": src,
-            "replaces": replaces,
+            "replaces": replaces,          # the first one (older readers use this)
+            "replaces_all": replaces_all,  # every decision this line replaces
             "struck": struck_m is not None,
             "replaced_by": int(struck_m.group(4)) if struck_m and struck_m.group(4) else None,
             "from_proposal": from_p,
@@ -554,8 +695,9 @@ def render_note(project: str, row: dict) -> str:
     ]
     if row["src"]:
         meta.append(f"src: {row['src']}")
-    if row["replaces"] is not None:
-        meta.append(f"replaces: D{row['replaces']}")
+    olds = row.get("replaces_all") or ([row["replaces"]] if row["replaces"] is not None else [])
+    if olds:
+        meta.append("replaces: " + ", ".join(f"D{r}" for r in olds))
     if row["replaced_by"] is not None:
         meta.append(f"replaced_by: D{row['replaced_by']}")
     if row.get("from_proposal") is not None:
@@ -567,8 +709,8 @@ def render_note(project: str, row: dict) -> str:
     # One link per topic: the vault graph draws decision → concept from it. The concept
     # note may not exist yet (knowledge-extract makes it once 2 files of the topic were written).
     body += [f"Topic: [[concepts/{project}-{t}]]" for t in row.get("topics") or []]
-    if row["replaces"] is not None:
-        body.append(f"Replaces [[decisions/{project}-D{row['replaces']}]]")
+    for r in olds:  # one link, so one graph edge, per replaced decision
+        body.append(f"Replaces [[decisions/{project}-D{r}]]")
     if row["replaced_by"] is not None:
         body.append(f"Replaced by D{row['replaced_by']}")
     if row.get("from_proposal") is not None:
@@ -921,7 +1063,7 @@ def run(
     for name in ("add", "supersede"):
         p = sub.add_parser(name)
         if name == "supersede":
-            p.add_argument("old_id", help="id to replace, e.g. D1")
+            p.add_argument("old_id", help="id(s) to replace, e.g. D1 or D1,D2")
         p.add_argument("text", help="the decision, one line, max 300 characters")
         p.add_argument("--src", help="commit or ref this decision came from (optional)")
         topic_opts(p)
@@ -938,8 +1080,17 @@ def run(
     p = sub.add_parser("confirm", help="turn proposal P<n> into a decision")
     p.add_argument("pid", help="proposal id, e.g. P1")
     p.add_argument("--text", help="record it in these words instead")
-    p.add_argument("--supersedes", help="decision this one replaces, e.g. D3")
+    p.add_argument("--supersedes", help="decision(s) this one replaces, e.g. D3 or D3,D5")
     p.add_argument("--src", help="commit or ref (optional)")
+    topic_opts(p)
+    common(p)
+    p = sub.add_parser("question", help="add an open question (the card shows it until it is answered)")
+    p.add_argument("text", help="the question, one line")
+    common(p)
+    p = sub.add_parser("answer", help="mark Q<n> answered; --decision also records the answer as a decision")
+    p.add_argument("qid", help="question id, e.g. Q2")
+    p.add_argument("--decision", help="record this as the decision that answers it (same hub write)")
+    p.add_argument("--src", help="commit or ref (optional, with --decision)")
     topic_opts(p)
     common(p)
     p = sub.add_parser("reject", help="close proposal P<n>; it is kept, struck through, never proposed again")
@@ -961,7 +1112,7 @@ def run(
     p.add_argument("--project", help="hub name (default: from .raven/manifest.json or git)")
     args = ap.parse_args(argv)
 
-    root = pathlib.Path(root or os.environ.get("CLAUDE_PROJECT_DIR") or ".").resolve()
+    root = pathlib.Path(root).resolve() if root else vc.project_root()
     if args.cmd == "export":
         return _export(args, root, out, err)
     if args.cmd == "show":
@@ -971,7 +1122,7 @@ def run(
     hub = vc.PROJECTS / f"{project}.md"
 
     # Mask secrets before any text goes anywhere (stderr line if anything was masked).
-    for field in ("text",):
+    for field in ("text", "decision"):
         raw = getattr(args, field, None)
         if raw:
             safe_text = vc.redact_for_write(raw, "decision text")
@@ -1001,22 +1152,22 @@ def _apply(args, project: str, hub: pathlib.Path, date: str, out, err) -> int:
     """Read the hub, make the one edit the command asks for, write it (or show it)."""
     try:
         encoding, newline = "utf-8", "\n"
-        if hub.exists() or (not args.dry_run and args.cmd in ("add", "supersede", "propose")):
+        if hub.exists() or (not args.dry_run and args.cmd in ("add", "supersede", "propose", "question")):
             hub = vc.ensure_project_hub(project)
             # Kept as found: a Windows-1252 hub stays Windows-1252, CRLF stays CRLF.
             hub_text, encoding, newline = vc.read_text_exact(hub)
-        elif args.cmd in ("add", "supersede", "propose"):
+        elif args.cmd in ("add", "supersede", "propose", "question"):
             hub_text = ""
         else:
             raise DecisionError(f"no hub at {hub}")
         lines: list[str] = []
         if args.cmd in ("add", "supersede"):
-            supersedes = parse_id(args.old_id) if args.cmd == "supersede" else None
+            supersedes = parse_ids(args.old_id) if args.cmd == "supersede" else None
             new_text, new_line, struck = apply_decision(
                 hub_text, args.text, date=date, src=args.src, supersedes=supersedes,
                 topics=args.topics, fallback_topics=args.src_topics,
             )
-            lines = [new_line] + ([struck] if struck else [])
+            lines = [new_line] + (struck.split("\n") if struck else [])
         elif args.cmd == "propose":
             known = find_known(hub_text, args.text)
             if known:  # one proposal per decision; a rejected one is never proposed again
@@ -1029,12 +1180,26 @@ def _apply(args, project: str, hub: pathlib.Path, date: str, out, err) -> int:
             )
             lines = [new_line]
         elif args.cmd == "confirm":
-            supersedes = parse_id(args.supersedes) if args.supersedes else None
+            supersedes = parse_ids(args.supersedes) if args.supersedes else None
             new_text, d_line, struck, p_line = confirm_proposal(
                 hub_text, parse_pid(args.pid), date=date, text=args.text, src=args.src, supersedes=supersedes,
                 topics=args.topics, fallback_topics=args.src_topics,
             )
-            lines = [d_line] + ([struck] if struck else []) + [p_line]
+            lines = [d_line] + (struck.split("\n") if struck else []) + [p_line]
+        elif args.cmd == "question":
+            try:
+                new_text, line = apply_question(hub_text, args.text, date=date)
+            except DecisionError as exc:
+                if str(exc).startswith("already open"):
+                    print(f"decision: {exc}; nothing written", file=out)
+                    return 0
+                raise
+            lines = [line]
+        elif args.cmd == "answer":
+            new_text, lines = answer_question(
+                hub_text, parse_qid(args.qid), date=date, decision_text=args.decision, src=args.src,
+                topics=args.topics, fallback_topics=args.src_topics,
+            )
         elif args.cmd == "reject":
             new_text, p_line = close_proposal(hub_text, parse_pid(args.pid), "rejected")
             lines = [p_line]
@@ -1062,6 +1227,7 @@ def _apply(args, project: str, hub: pathlib.Path, date: str, out, err) -> int:
         return 0
 
     verb = {"propose": "proposal recorded in", "reject": "proposal rejected in",
+            "question": "question recorded in", "answer": "question answered in",
             "expire": "proposals expired in"}.get(args.cmd, "decision recorded in")
     return commit_hub(project, hub, new_text, encoding, newline, lines, out=out, err=err, verb=verb)
 

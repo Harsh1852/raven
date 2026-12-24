@@ -33,9 +33,9 @@ END_EVENTS = {"exit", "checkin", "push", "pull"}
 
 
 def _root() -> Path:
-    import os
+    from vault_common import project_root
 
-    return Path(os.environ.get("CLAUDE_PROJECT_DIR") or ".").resolve()
+    return project_root()
 
 
 def _meta(card: Path) -> dict[str, str]:

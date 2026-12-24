@@ -141,10 +141,17 @@ def _detect_secrets(context: str) -> bool:
 
 
 def _find_project_root() -> Path:
-    """Walk up from cwd to the nearest .git directory. Falls back to cwd."""
+    """CLAUDE_PROJECT_DIR, else the nearest folder up from cwd with .git, else the nearest
+    with .raven/manifest.json, else cwd. Never the shell's subfolder (src/.raven/)."""
+    env = os.environ.get("CLAUDE_PROJECT_DIR")
+    if env:
+        return Path(env)
     d = Path.cwd()
     for candidate in [d, *d.parents]:
-        if (candidate / ".git").is_dir():
+        if (candidate / ".git").exists():  # a folder, or a file in a worktree
+            return candidate
+    for candidate in [d, *d.parents]:
+        if (candidate / ".raven" / "manifest.json").is_file():
             return candidate
     return d
 
@@ -462,7 +469,7 @@ def write_session_json(tier: str, score: int, reasons: List[str], model: str, pr
     Returns:
         Path to written file
     """
-    raven_dir = Path.cwd() / ".raven"
+    raven_dir = _find_project_root() / ".raven"
     raven_dir.mkdir(exist_ok=True)
 
     session_file = raven_dir / ".model-session.json"
@@ -725,7 +732,7 @@ def main():
             sys.path.insert(0, str(_cc_dir))
         from cost_calc import append_turn_log, estimate, running_total_usd, repo_name
         est = estimate(model, len(args.prompt or ""))
-        stamp = Path(os.environ.get("CLAUDE_PROJECT_DIR") or Path.cwd()) / ".raven" / ".route-stamp"
+        stamp = _find_project_root() / ".raven" / ".route-stamp"
         try:
             stamp.parent.mkdir(parents=True, exist_ok=True)
             stamp.write_text(datetime.utcnow().isoformat() + "Z\n", encoding="utf-8")

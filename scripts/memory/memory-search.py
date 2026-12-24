@@ -424,8 +424,8 @@ def related(target: str, *, project: str, root: pathlib.Path, limit: int = RELAT
                           f"searched (check --project)")
 
     source = ""
-    if _looks_like_path(target, root):
-        rel = topics_mod.relative_path(target, str(root), project)
+    if _looks_like_path(target, root) or (pathlib.Path.cwd() / target).is_file():
+        rel = topics_mod.relative_path(vc.from_shell(target, root), str(root), project)
         if rel is None:
             return 1, [f"memory-search: {target} is outside project '{project}' ({root}); "
                        f"no topic to look up"]
@@ -533,7 +533,7 @@ def run(argv: list[str], *, root: Optional[pathlib.Path] = None, out=None, err=N
     except SystemExit as exc:
         return int(exc.code) if isinstance(exc.code, int) else 2
 
-    root = pathlib.Path(root or os.environ.get("CLAUDE_PROJECT_DIR") or ".").resolve()
+    root = pathlib.Path(root).resolve() if root else vc.project_root()
     if args.related is not None:
         if args.query is not None or args.any_mode or args.all_projects:
             print("memory-search: --related takes no words, --any or --all-projects", file=err)

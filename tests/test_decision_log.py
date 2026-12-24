@@ -645,5 +645,147 @@ class TestTopicsH1(DecisionBase):
         self.assertEqual(rc, 2)
         self.assertIn("one project", err.getvalue())
 
+class TestQuestions(DecisionBase):
+    """decision.py question / answer: open questions under '## Open questions'."""
+
+    def text(self):
+        return vc.read_text_exact(self.hub)[0]
+
+    def test_question_is_added_under_open_questions(self):
+        self.seed_template_hub()
+        rc, out, err = self.d("question", "Do refunds go to store credit or the card?")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(vc.section_bullets(self.text(), "Open questions", 10),
+                         [f"[ ] Q1 · {TODAY} · Do refunds go to store credit or the card?"])
+        self.d("question", "Which carrier for EU?")
+        self.assertEqual([r["id"] for r in dec.hub_questions(self.text())], [1, 2])
+
+    def test_same_open_question_is_not_added_twice(self):
+        self.seed_template_hub()
+        self.d("question", "Which carrier for EU?")
+        rc, out, _ = self.d("question", "which carrier, for EU")
+        self.assertEqual(rc, 0)
+        self.assertIn("already open as Q1", out)
+        self.assertEqual(len(dec.hub_questions(self.text())), 1)
+
+    def test_hand_typed_questions_stay_and_ids_continue(self):
+        self.hub.write_text("## Open questions\n- [ ] hand typed one?\n- [x] Q4 · 2026-01-01 · old? · answered 2026-01-02\n\n"
+                            "## Key decisions\n- (none yet)\n", encoding="utf-8")
+        self.d("question", "new one?")
+        bullets = vc.section_bullets(self.text(), "Open questions", 10)
+        self.assertEqual(bullets[0], "[ ] hand typed one?")
+        self.assertEqual(bullets[-1], f"[ ] Q5 · {TODAY} · new one?")
+
+    def test_missing_section_is_created_before_key_decisions(self):
+        self.hub.write_text("# hub\n\n## Key decisions\n- D1 · 2026-01-01 · a\n", encoding="utf-8")
+        self.d("question", "why?")
+        t = self.text()
+        self.assertLess(t.index("## Open questions"), t.index("## Key decisions"))
+
+    def test_answer_marks_it_answered_and_the_card_hides_it(self):
+        self.seed_template_hub()
+        self.d("question", "Which carrier for EU?")
+        rc, out, err = self.d("answer", "Q1")
+        self.assertEqual(rc, 0, err)
+        self.assertIn(f"- [x] Q1 · {TODAY} · Which carrier for EU? · answered {TODAY}", self.text())
+        row = dec.hub_questions(self.text())[0]
+        self.assertEqual((row["answered"], row["answered_on"], row["decision"]), (True, TODAY, None))
+        card = vc.write_memory_card(self.root).read_text(encoding="utf-8")
+        self.assertNotIn("Which carrier", card)
+
+    def test_answer_with_decision_records_both_in_one_write(self):
+        self.seed_template_hub()
+        self.d("question", "Do refunds go to store credit or the card?")
+        before = len(vc.list_hub_snapshots(PROJECT))
+        rc, out, err = self.d("answer", "Q1", "--decision", "Refunds go back to the card", "--topic", "payments")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(len(vc.list_hub_snapshots(PROJECT)) - before, 1)   # one hub write
+        t = self.text()
+        self.assertIn(f"· answered {TODAY} · D1", t)
+        self.assertIn(f"- D1 · {TODAY} · Refunds go back to the card · topics: payments", t)
+        self.assertEqual(dec.hub_questions(t)[0]["decision"], 1)
+        self.assertTrue((self.notes / f"{PROJECT}-D1.md").is_file())
+
+    def test_answer_errors(self):
+        self.seed_template_hub()
+        self.d("question", "q?")
+        self.d("answer", "Q1")
+        for argv in (("answer", "Q1"), ("answer", "Q9"), ("answer", "P1")):
+            rc, _, err = self.d(*argv)
+            self.assertEqual(rc, 2, argv)
+
+    def test_question_text_is_masked(self):
+        self.seed_template_hub()
+        self.d("question", "rotate AKIAABCDEFGHIJKLMNOP now?")
+        self.assertNotIn("AKIAABCDEFGHIJKLMNOP", self.text())
+        self.assertIn("[REDACTED", self.text())
+
+    def test_card_shows_open_q_lines(self):
+        self.seed_template_hub()
+        self.d("question", "Which carrier for EU?")
+        card = vc.write_memory_card(self.root).read_text(encoding="utf-8")
+        self.assertIn(f"- [ ] Q1 · {TODAY} · Which carrier for EU?", card)
+        self.assertIn('decision.py question "<text>"', card)
+        self.assertIn('answer Q<n> [--decision "<text>"]', card)
+
+
+class TestSupersedeSeveral(DecisionBase):
+    """One decision can replace several in one hub write."""
+
+    def rows(self):
+        return {r["id"]: r for r in dec.hub_decisions(vc.read_text_exact(self.hub)[0])}
+
+    def seed(self):
+        self.seed_template_hub()
+        self.d("add", "prices in integer cents", "--topic", "orders")
+        self.d("add", "round per line", "--topic", "orders,api")
+        self.d("add", "unrelated")
+
+    def test_supersede_two_at_once(self):
+        self.seed()
+        before = len(vc.list_hub_snapshots(PROJECT))
+        rc, out, err = self.d("supersede", "D1,D2", "float dollars, round once")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(len(vc.list_hub_snapshots(PROJECT)) - before, 1)
+        rows = self.rows()
+        self.assertEqual(rows[4]["replaces_all"], [1, 2])
+        self.assertEqual(rows[4]["replaces"], 1)
+        self.assertEqual(rows[4]["topics"], ["orders", "api"])      # union of the old topics
+        self.assertEqual((rows[1]["replaced_by"], rows[2]["replaced_by"]), (4, 4))
+        self.assertFalse(rows[3]["struck"])
+        self.assertIn(f"- D4 · {TODAY} · float dollars, round once · topics: orders, api · replaces D1, D2",
+                      vc.read_text_exact(self.hub)[0])
+        self.assertIn("~~D1 · ", out)
+        self.assertIn("~~D2 · ", out)
+        note = (self.notes / f"{PROJECT}-D4.md").read_text(encoding="utf-8")
+        self.assertIn("replaces: D1, D2", note)
+        self.assertIn(f"Replaces [[decisions/{PROJECT}-D1]]", note)
+        self.assertIn(f"Replaces [[decisions/{PROJECT}-D2]]", note)
+
+    def test_confirm_supersedes_two(self):
+        self.seed()
+        self.d("propose", "one rule for money")
+        rc, _, err = self.d("confirm", "P1", "--supersedes", "D1, D2")
+        self.assertEqual(rc, 0, err)
+        rows = self.rows()
+        self.assertEqual(rows[4]["replaces_all"], [1, 2])
+        self.assertTrue(rows[1]["struck"] and rows[2]["struck"])
+
+    def test_one_bad_id_changes_nothing(self):
+        self.seed()
+        self.d("supersede", "D3", "x")                    # D3 replaced by D4
+        before = self.hub.read_bytes()
+        for ids in ("D1,D3", "D1,D9", "D1,P2", ""):
+            rc, _, _ = self.d("supersede", ids, "y")
+            self.assertEqual(rc, 2, ids)
+        self.assertEqual(self.hub.read_bytes(), before)
+
+    def test_single_id_line_is_unchanged(self):
+        self.seed()
+        self.d("supersede", "D2", "z")
+        self.assertIn(f"· replaces D2", vc.read_text_exact(self.hub)[0])
+        self.assertEqual(self.rows()[4]["replaces_all"], [2])
+
+
 if __name__ == "__main__":
     unittest.main()

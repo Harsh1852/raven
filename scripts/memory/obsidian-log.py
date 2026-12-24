@@ -38,6 +38,7 @@ from vault_common import (  # noqa: E402
     write_memory_card,
     maybe_rotate_sessions,
     manifest_project_name,
+    project_root,
     redact_for_write,
 )
 
@@ -229,7 +230,7 @@ tags: [session, raven]
 
     # Agent start surface — in-repo card. Must succeed independently of rotation.
     try:
-        root = pathlib.Path(os.environ.get("CLAUDE_PROJECT_DIR") or ".").resolve()
+        root = project_root()
         write_memory_card(
             root,
             session_id=session_id,

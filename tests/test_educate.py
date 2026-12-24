@@ -22,6 +22,10 @@ def _load(name: str, path: Path):
 
 class TestEducate(unittest.TestCase):
     def setUp(self):
+        # Tests below set CLAUDE_PROJECT_DIR; restore it so it cannot leak into later tests.
+        env = patch.dict(os.environ)
+        env.start()
+        self.addCleanup(env.stop)
         self.td = tempfile.TemporaryDirectory()
         self.root = Path(self.td.name)
         (self.root / ".raven").mkdir()

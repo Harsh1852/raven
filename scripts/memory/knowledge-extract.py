@@ -375,11 +375,7 @@ def update_hub(
 
 
 def project_root() -> str:
-    env = os.environ.get("CLAUDE_PROJECT_DIR")
-    if env:
-        return env
-    top = vc.run(["git", "rev-parse", "--show-toplevel"])
-    return top or os.getcwd()
+    return str(vc.project_root())
 
 
 WRITE_TOOLS = ("Write", "Edit", "MultiEdit", "NotebookEdit")
@@ -410,6 +406,77 @@ def written_files(transcript: pathlib.Path) -> list[str]:
     return out
 
 
+GIT_FILES_MAX = 2000  # a working tree with more changed paths than this is not tracked per turn
+
+
+def session_start_ns(transcript: pathlib.Path) -> int:
+    """When the session began: the first transcript entry's timestamp, else the file's
+    birth time (where the OS has one), else 0 (then dirty files all count once)."""
+    try:
+        with transcript.open(encoding="utf-8", errors="replace") as fh:
+            for _ in range(20):
+                line = fh.readline()
+                if not line:
+                    break
+                try:
+                    ts = json.loads(line).get("timestamp")
+                except (ValueError, AttributeError):
+                    continue
+                if isinstance(ts, str) and ts:
+                    dt = datetime.datetime.fromisoformat(ts.replace("Z", "+00:00"))
+                    return int(dt.timestamp() * 1_000_000_000)
+    except (OSError, ValueError):
+        pass
+    try:
+        return int(transcript.stat().st_birthtime * 1_000_000_000)
+    except (OSError, AttributeError):
+        return 0
+
+
+def git_changed_files(root: pathlib.Path, seen: dict, since_ns: int) -> tuple[list[str], dict]:
+    """Files git sees as changed since the last end of turn: committed since the HEAD
+    recorded then, and working-tree changes (porcelain, untracked included) whose
+    modification time is new. The agent may edit through Bash, which Write/Edit tool
+    calls do not show. Returns (absolute paths, new state). No git: ([], seen)."""
+    top = vc.run(["git", "-C", str(root), "rev-parse", "--show-toplevel"])
+    if not top:
+        return [], seen
+    top_p = pathlib.Path(top)
+    head = vc.run(["git", "-C", top, "rev-parse", "HEAD"])
+    out: list[str] = []
+    last_head = seen.get("head")
+    if head and last_head and last_head != head:
+        diff = vc.run(["git", "-C", top, "diff", "--name-only", last_head, head])
+        out += [str(top_p / ln) for ln in diff.splitlines() if ln.strip()]
+    raw = vc.run(["git", "-C", top, "status", "--porcelain=v1", "-z", "--untracked-files=all"])
+    entries = raw.split("\0") if raw else []
+    if len(entries) > GIT_FILES_MAX:
+        entries = []  # too many to follow; Write/Edit files still count
+    old = seen.get("mtimes") or {}
+    mtimes: dict[str, int] = {}
+    i = 0
+    while i < len(entries):
+        e = entries[i]
+        i += 1
+        if len(e) < 4:
+            continue
+        status, rel = e[:2], e[3:]
+        if status[0] in "RC":
+            i += 1  # the next entry is the old name of a rename/copy
+        path = top_p / rel
+        try:
+            mt = path.stat().st_mtime_ns
+        except OSError:
+            mt = 0  # deleted
+        mtimes[rel] = mt
+        if old.get(rel) == mt:
+            continue  # unchanged since the last end of turn: counted then
+        if rel not in old and mt and mt < since_ns:
+            continue  # dirty before this session started
+        out.append(str(path))
+    return list(dict.fromkeys(out)), {"head": head or last_head, "mtimes": mtimes}
+
+
 def _turn_files(root: Optional[str], payload: dict, sp: str, out) -> Optional[tuple[list[str], str]]:
     """(files written since the last Stop, today) from the hook's transcript, or None
     when there is no transcript (a manual run: then the session note is used).
@@ -426,13 +493,20 @@ def _turn_files(root: Optional[str], payload: dict, sp: str, out) -> Optional[tu
     done = state.get(key, {}).get("files", 0)
     if done > len(files):  # transcript replaced (a rewind): start over
         done = 0
-    state[key] = {**state.get(key, {}), "files": len(files)}
+    entry = state.get(key, {})
+    # first turn of a session: dirty files older than the session are not its work
+    since = int(entry.get("since") or session_start_ns(pathlib.Path(transcript)))
+    try:
+        git_files, git_state = git_changed_files(rootp, entry.get("git") or {}, since)
+    except Exception:  # fail-soft: git problems never stop the turn
+        git_files, git_state = [], entry.get("git") or {}
+    state[key] = {**entry, "files": len(files), "git": git_state, "since": since}
     try:
         cap._save_state(rootp, state)
     except OSError as exc:
         print(f"knowledge-extract: could not save capture state ({exc})", file=out)
     today = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d")
-    return list(dict.fromkeys(files[done:])), today
+    return list(dict.fromkeys(files[done:] + git_files)), today
 
 
 def concepts(

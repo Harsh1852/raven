@@ -341,5 +341,78 @@ class TestHubConcepts(ExtractBase):
         self.assertEqual(self.hub().read_text(encoding="utf-8"), before)
 
 
+class TestGitChangedFiles(ExtractBase):
+    """Files the agent changed through Bash (no Write/Edit tool call) count too, once."""
+
+    def setUp(self):
+        super().setUp()
+        import shutil, subprocess
+        self.git = shutil.which("git")
+        if not self.git:
+            self.skipTest("git not installed")
+        self.root = self.sessions.parent / "repo"
+        (self.root / ".raven").mkdir(parents=True)
+        self.sp = subprocess
+        self.env = dict(__import__("os").environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@e",
+                        GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@e")
+        self.g("init", "-q")
+        (self.root / ".gitignore").write_text(".raven/\n")
+        self.g("add", "-A")
+        self.g("commit", "-q", "-m", "init")
+        self.tx = self.sessions.parent / "t.jsonl"
+        self.tx.write_text('{"type":"user","timestamp":"2000-01-01T00:00:00Z","message":{"role":"user","content":"x"}}\n',
+                           encoding="utf-8")
+        self.payload = {"session_id": "s1", "transcript_path": str(self.tx)}
+
+    def g(self, *a):
+        return self.sp.run([self.git, "-C", str(self.root), *a], check=True, env=self.env,
+                           capture_output=True, text=True)
+
+    def write(self, rel, text="x\n"):
+        path = self.root / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+
+    def turn_files(self):
+        got = kx._turn_files(str(self.root), self.payload, PROJECT, io.StringIO())
+        return sorted(topics.relative_path(f, str(self.root), PROJECT) for f in got[0])
+
+    def test_bash_written_files_count_once(self):
+        self.write("src/orders/a.py")
+        self.write("src/orders/b.py")
+        self.assertEqual(self.turn_files(), ["src/orders/a.py", "src/orders/b.py"])
+        self.assertEqual(self.turn_files(), [])                       # same state: not again
+        import time
+        time.sleep(0.05)
+        self.write("src/orders/a.py", "changed\n")                    # changed again: counts again
+        self.assertEqual(self.turn_files(), ["src/orders/a.py"])
+
+    def test_files_committed_during_the_turn_count(self):
+        self.turn_files()                                             # records HEAD
+        self.write("src/auth/login.py")
+        self.g("add", "-A")
+        self.g("commit", "-q", "-m", "c")
+        self.assertEqual(self.turn_files(), ["src/auth/login.py"])
+
+    def test_ignored_tool_files_do_not_become_topics(self):
+        self.write("node_modules/x/index.js")
+        self.write("src/orders/a.py")
+        found = []
+        n, _ = kx.concepts(PROJECT, str(self.root), out=io.StringIO(), payload=self.payload, topics_out=found)
+        self.assertEqual(found, ["orders"])
+
+    def test_dirty_before_the_session_is_not_this_sessions_work(self):
+        self.write("src/old/legacy.py")
+        import os
+        os.utime(self.root / "src/old/legacy.py", (946684000, 946684000))   # before the session
+        self.tx.write_text('{"timestamp":"2020-01-01T00:00:00Z"}\n', encoding="utf-8")
+        self.assertEqual(self.turn_files(), [])
+
+    def test_no_git_is_fine(self):
+        with mock.patch.object(vc, "run", return_value=""):
+            self.write("src/orders/a.py")
+            self.assertEqual(self.turn_files(), [])
+
+
 if __name__ == "__main__":
     unittest.main()

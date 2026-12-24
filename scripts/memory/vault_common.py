@@ -138,11 +138,48 @@ def run(cmd: list, **kw) -> str:
         return ""
 
 
+def project_root(start: Optional[pathlib.Path] = None) -> pathlib.Path:
+    """The project's root folder, wherever the shell is inside it:
+    CLAUDE_PROJECT_DIR, else the git top folder of the current folder, else the nearest
+    folder above it with .raven/manifest.json, else the current folder. An agent that
+    runs a script from src/ must not get a project called 'src'."""
+    env = os.environ.get("CLAUDE_PROJECT_DIR")
+    if env:
+        return pathlib.Path(env).resolve()
+    here = pathlib.Path(start or pathlib.Path.cwd()).resolve()
+    top = run(["git", "-C", str(here), "rev-parse", "--show-toplevel"])
+    if top:
+        return pathlib.Path(top).resolve()
+    for folder in (here, *here.parents):
+        if (folder / ".raven" / "manifest.json").is_file():
+            return folder
+    return here
+
+
+def from_shell(raw: str, root: Optional[pathlib.Path]) -> str:
+    """A relative path typed in a subfolder of the project (src/orders → 'helpers.py')
+    made absolute from that folder, so it is not read as relative to the project root.
+    Anything else is returned as given."""
+    raw = (raw or "").strip()
+    if not raw or not root or pathlib.PureWindowsPath(raw).is_absolute() or pathlib.PurePosixPath(raw).is_absolute():
+        return raw
+    try:
+        here = pathlib.Path.cwd().resolve()
+        rootp = pathlib.Path(root).resolve()
+        if here != rootp and rootp in here.parents:
+            return str(here / raw)
+    except OSError:
+        pass
+    return raw
+
+
 def get_project(cwd: Optional[pathlib.Path] = None) -> str:
-    remote = run(["git", "remote", "get-url", "origin"])
+    """Repo name from the git remote of the project root, else the root folder's name."""
+    root = pathlib.Path(cwd) if cwd else project_root()
+    remote = run(["git", "-C", str(root), "remote", "get-url", "origin"])
     if remote:
         return remote.rstrip("/").split("/")[-1].replace(".git", "")
-    return (cwd or pathlib.Path.cwd()).name
+    return root.name
 
 
 def ensure_dirs() -> None:
@@ -151,9 +188,7 @@ def ensure_dirs() -> None:
 
 
 def _read_manifest_stack() -> str:
-    man = pathlib.Path(".raven") / "manifest.json"
-    if not man.exists():
-        man = pathlib.Path.cwd() / ".raven" / "manifest.json"
+    man = project_root() / ".raven" / "manifest.json"
     if not man.exists():
         return "unknown"
     try:
@@ -551,8 +586,9 @@ CARD_PROPOSAL_MAX_CHARS = 240  # one pasted paragraph must not eat the card
 
 
 def manifest_project_name(cwd: Optional[pathlib.Path] = None) -> str:
-    """Project stamp for the card: .raven/manifest.json then git remote."""
-    root = cwd or pathlib.Path.cwd()
+    """Project stamp for the card: .raven/manifest.json then git remote, read at `cwd`
+    when given, else at the project root (see project_root)."""
+    root = pathlib.Path(cwd) if cwd else project_root()
     man = root / ".raven" / "manifest.json"
     try:
         name = json.loads(man.read_text()).get("project")
@@ -1239,8 +1275,9 @@ def _card_decision_rule(root: pathlib.Path, dec: str = "decision.py") -> str:
         f"- Decision stated or agreed, any wording (not one-offs): {dec} propose "
         "\"<sentence>\" --asked [--topic <area>]; ask: Record as decision (topics: <area>, if set) / "
         "Change wording (or topic) / Drop it. Yes: confirm P<n> [--text …] [--topic …] (conflicts "
-        "with a live decision? say which: confirm P<n> --supersedes D<n>). No: reject P<n>. "
-        "Never record a decision without the user's yes.\n"
+        "with a live decision? say which: confirm P<n> --supersedes D<n>[,D<m>]). No: reject P<n>. "
+        "Never record a decision without the user's yes. An open question the user raises: ask, then "
+        "decision.py question \"<text>\"; once answered: answer Q<n> [--decision \"<text>\"].\n"
     )
 
 

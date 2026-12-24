@@ -13,10 +13,17 @@ from pathlib import Path
 
 
 def find_project_root() -> Path:
-    """Walk up from cwd to the nearest .git directory. Falls back to cwd."""
+    """CLAUDE_PROJECT_DIR, else the nearest folder up from cwd with .git, else the nearest
+    with .raven/manifest.json, else cwd. Never the shell's subfolder (src/.raven/)."""
+    env = os.environ.get("CLAUDE_PROJECT_DIR")
+    if env:
+        return Path(env)
     d = Path.cwd()
     for candidate in [d, *d.parents]:
-        if (candidate / ".git").is_dir():
+        if (candidate / ".git").exists():  # a folder, or a file in a worktree
+            return candidate
+    for candidate in [d, *d.parents]:
+        if (candidate / ".raven" / "manifest.json").is_file():
             return candidate
     return d
 
