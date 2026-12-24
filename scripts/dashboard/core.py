@@ -2293,6 +2293,18 @@ def render_knowledge_graph_section(
     <label style="margin-right:12px;"><input type="checkbox" class="kg-type" value="session" checked> session</label>
     <label style="margin-right:12px;"><input type="checkbox" class="kg-type" value="unknown" checked> unknown</label>
   </div>
+  <div id="kg-tools" style="margin-bottom:12px;font-size:13px;color:#cbd5e1;display:flex;flex-wrap:wrap;gap:8px;align-items:center;">
+    <input id="kg-search" list="kg-names" placeholder="Search a box…" style="padding:6px 8px;background:#0f172a;color:#e2e8f0;border:1px solid #334155;border-radius:6px;min-width:180px;">
+    <label style="margin:0 6px;"><input type="checkbox" id="kg-ego" checked> ego mode</label>
+    <span style="color:#94a3b8;">Path:</span>
+    <input id="kg-path-from" list="kg-names" placeholder="from" style="padding:6px 8px;background:#0f172a;color:#e2e8f0;border:1px solid #334155;border-radius:6px;width:140px;">
+    <span>→</span>
+    <input id="kg-path-to" list="kg-names" placeholder="to" style="padding:6px 8px;background:#0f172a;color:#e2e8f0;border:1px solid #334155;border-radius:6px;width:140px;">
+    <button type="button" id="kg-path-go" style="padding:6px 10px;background:#0284c7;color:#fff;border:none;border-radius:6px;cursor:pointer;">Show path</button>
+    <button type="button" id="kg-clear" style="padding:6px 10px;background:#334155;color:#e2e8f0;border:none;border-radius:6px;cursor:pointer;">Clear</button>
+    <span id="kg-tool-msg" style="color:#94a3b8;"></span>
+    <datalist id="kg-names"></datalist>
+  </div>
   <div style="display:grid;grid-template-columns:minmax(280px,1fr) minmax(320px,1.1fr);gap:16px;align-items:start;">
     <div>
       <div id="kg-canvas" style="height:600px;background:#1e293b;border-radius:8px;border:1px solid #334155;overflow:auto;"></div>
@@ -2300,6 +2312,7 @@ def render_knowledge_graph_section(
         Hubs: a project points at its concepts, sessions and decisions no concept holds; a concept at its decisions ·
         <span style="color:#f59e0b;">- - -</span> path of a replaced decision ·
         <span style="color:#fda4af;">▭ dashed rose</span> proposed, not confirmed ·
+        <span style="color:#64748b;">· · ·</span> a session wrote files of that concept ·
         faded = replaced
       </div>
       <div id="kg-nodelist" style="margin-top:12px;max-height:280px;overflow:auto;background:#1e293b;border-radius:8px;padding:8px;"></div>
@@ -2330,6 +2343,7 @@ def render_knowledge_graph_section(
       proposal: '#fda4af', replaced: '#64748b'
     }};
     const REPLACED_EDGE = '#f59e0b';  // amber dashes: the path into and out of a replaced decision
+    const TOUCHED_EDGE = '#64748b';   // grey dashes: a session wrote files of that concept
     let network = null;
 
     function esc(s) {{
@@ -2450,6 +2464,144 @@ def render_knowledge_graph_section(
       try {{ document.getElementById('kg-panel').scrollIntoView({{ behavior: 'smooth', block: 'nearest' }}); }} catch (e) {{}}
     }};
 
+    // ── Graph tools: size by links, ego mode, search, path ───────────────────
+    // Shared by both views. `current` is what rebuild() drew; the view-specific parts are
+    // offlinePos/offlineSize (offline SVG) and visData (vis-network DataSets).
+    const PATH_COLOR = '#38bdf8';
+    let current = {{ nodes: [], edges: [] }};
+    let egoAnchor = null;
+    let offlinePos = {{}}, offlineSize = {{}};
+    let visData = null;
+    const toolMsg = (text) => {{ const m = document.getElementById('kg-tool-msg'); if (m) m.textContent = text || ''; }};
+    const egoOn = () => {{ const c = document.getElementById('kg-ego'); return !c || c.checked; }};
+    // A box grows with its links, relative to the busiest box shown: one link (or none) is 1×,
+    // the busiest is 2.5×, log scale in between.
+    const SIZE_MAX = 2.5;
+    const sizeFactor = (deg, maxDeg) => {{
+      const lo = Math.log(2), hi = Math.log(1 + Math.max(maxDeg || 0, 2));
+      const t = Math.max(0, (Math.log(1 + (deg || 0)) - lo) / (hi - lo));
+      return Math.round((1 + (SIZE_MAX - 1) * Math.min(1, t)) * 100) / 100;
+    }};
+    function degreeMap(edges) {{
+      const d = {{}};
+      edges.forEach(e => {{ if (e.from !== e.to) {{ d[e.from] = (d[e.from] || 0) + 1; d[e.to] = (d[e.to] || 0) + 1; }} }});
+      return d;
+    }}
+    function egoSet(id) {{
+      const nodes = new Set([id]), edges = new Set();
+      current.edges.forEach(e => {{
+        if (e.from === id || e.to === id) {{ nodes.add(e.from); nodes.add(e.to); edges.add(e.id); }}
+      }});
+      return {{ nodes: nodes, edges: edges, path: false }};
+    }}
+    function shortestPath(a, b) {{
+      // Fewest links between two boxes, arrows ignored (BFS). null when they are not connected.
+      if (a === b) return {{ nodes: new Set([a]), edges: new Set(), path: true, steps: 0 }};
+      const adj = {{}};
+      current.edges.forEach(e => {{
+        (adj[e.from] = adj[e.from] || []).push([e.to, e.id]);
+        (adj[e.to] = adj[e.to] || []).push([e.from, e.id]);
+      }});
+      const prev = {{}}; prev[a] = null;
+      const queue = [a];
+      while (queue.length) {{
+        const cur = queue.shift();
+        if (cur === b) break;
+        (adj[cur] || []).forEach(([nxt, eid]) => {{
+          if (!(nxt in prev)) {{ prev[nxt] = [cur, eid]; queue.push(nxt); }}
+        }});
+      }}
+      if (!(b in prev)) return null;
+      const nodes = new Set([b]), edges = new Set();
+      let at = b, steps = 0;
+      while (prev[at]) {{ edges.add(prev[at][1]); at = prev[at][0]; nodes.add(at); steps++; }}
+      return {{ nodes: nodes, edges: edges, path: true, steps: steps }};
+    }}
+    function applyHighlight(hl) {{
+      // hl: null (show all) or {{ nodes, edges, path }}. Others are dimmed; a path is drawn in blue.
+      const container = document.getElementById('kg-canvas');
+      container.querySelectorAll('.kg-node').forEach(g => {{
+        const base = Number(g.getAttribute('data-base') || 1);
+        const on = !hl || hl.nodes.has(g.getAttribute('data-id'));
+        g.setAttribute('opacity', on ? base : base * 0.15);
+        const r = g.querySelector('rect');
+        if (r) {{
+          const pathNode = hl && hl.path && on;
+          r.setAttribute('stroke', pathNode ? PATH_COLOR : '#e2e8f0');
+          r.setAttribute('stroke-width', pathNode ? 2.5 : r.getAttribute('data-sw'));
+        }}
+      }});
+      container.querySelectorAll('line[data-eid]').forEach(l => {{
+        const eid = Number(l.getAttribute('data-eid'));
+        const on = !hl || hl.edges.has(eid);
+        const pathEdge = hl && hl.path && on;
+        l.setAttribute('opacity', on ? 1 : 0.12);
+        l.setAttribute('stroke', pathEdge ? PATH_COLOR : l.getAttribute('data-stroke'));
+        l.setAttribute('stroke-width', pathEdge ? 3 : 1.3);
+      }});
+      if (visData) {{
+        visData.nodes.update(current.nodes.map(n => {{
+          const on = !hl || hl.nodes.has(n.id);
+          const base = n.status === 'replaced' ? 0.45 : 1;
+          const pathNode = hl && hl.path && on;
+          return {{ id: n.id, opacity: on ? base : base * 0.15,
+                   borderWidth: pathNode ? 3 : (n.status === 'proposed' || n.status === 'replaced' ? 1.5 : 0.5),
+                   color: {{ background: n.color, border: pathNode ? PATH_COLOR : '#e2e8f0' }} }};
+        }}));
+        visData.edges.update(current.edges.map(e => {{
+          const on = !hl || hl.edges.has(e.id);
+          const pathEdge = hl && hl.path && on;
+          return {{ id: e.id, width: pathEdge ? 3 : 1,
+                   color: {{ color: pathEdge ? PATH_COLOR : e.edgeColor, opacity: on ? 1 : 0.12 }} }};
+        }}));
+      }}
+    }}
+    function resolveName(text) {{
+      // Exact label or id first, then the first box whose label or id contains the text.
+      const q = String(text || '').trim().toLowerCase();
+      if (!q) return null;
+      const exact = current.nodes.find(n => String(n.label).toLowerCase() === q || String(n.id).toLowerCase() === q);
+      if (exact) return exact.id;
+      const part = current.nodes.find(n => String(n.label).toLowerCase().includes(q) || String(n.id).toLowerCase().includes(q));
+      return part ? part.id : null;
+    }}
+    const labelOf = (id) => {{ const n = current.nodes.find(x => x.id === id); return n ? n.label : id; }};
+    function focusNode(id) {{
+      const container = document.getElementById('kg-canvas');
+      if (network) {{
+        try {{ network.focus(id, {{ scale: 1.1, animation: {{ duration: 400 }} }}); network.selectNodes([id]); }} catch (e) {{}}
+      }} else if (offlinePos[id]) {{
+        container.scrollLeft = Math.max(0, offlinePos[id].x - container.clientWidth / 2);
+        container.scrollTop = Math.max(0, offlinePos[id].y - container.clientHeight / 2);
+      }}
+    }}
+    function showPath(a, b) {{
+      const hl = shortestPath(a, b);
+      if (!hl) {{ toolMsg('No path between ' + labelOf(a) + ' and ' + labelOf(b) + '.'); applyHighlight(null); return; }}
+      applyHighlight(hl);
+      toolMsg('Path: ' + hl.steps + ' link' + (hl.steps === 1 ? '' : 's') + ' from ' + labelOf(a) + ' to ' + labelOf(b) + '.');
+      const f = document.getElementById('kg-path-from'), t = document.getElementById('kg-path-to');
+      if (f) f.value = labelOf(a);
+      if (t) t.value = labelOf(b);
+    }}
+    function onNodeClick(id, shift) {{
+      // Shift+click after a click: path from the first box to this one.
+      if (shift && egoAnchor && egoAnchor !== id) {{ showPath(egoAnchor, id); window.kgShowNode(id); return; }}
+      egoAnchor = id;
+      if (egoOn()) {{
+        const hl = egoSet(id);
+        applyHighlight(hl);
+        toolMsg(labelOf(id) + ': ' + (hl.nodes.size - 1) + ' linked box' + (hl.nodes.size === 2 ? '' : 'es') + '. Shift+click another box for a path.');
+      }} else {{ applyHighlight(null); toolMsg(''); }}
+      window.kgShowNode(id);
+    }}
+    function clearTools(showCenter) {{
+      egoAnchor = null;
+      applyHighlight(null);
+      toolMsg('');
+      if (showCenter) window.kgShowNode('__center__');
+    }}
+
     function drawOfflineSvg(nodesArr, edgesArr) {{
       // Always-on layout (no CDN). Hubs: a small force layout (Fruchterman-Reingold), so a
       // project or concept sits among the boxes it points at, like the vis-network view.
@@ -2461,7 +2613,8 @@ def render_knowledge_graph_section(
       const n = nodesArr.length;
       const k = 130;  // preferred distance between linked boxes
       const W = viewW, H = Math.max(560, viewW * 0.75);  // start area; the canvas is sized to fit below
-      const P = {{}};
+      const P = {{}}, SZ = {{}};
+      nodesArr.forEach(function(node) {{ SZ[node.id] = node.size || 1; }});
       nodesArr.forEach(function(node, i) {{
         const a = i * 2.399963, r = 30 + 18 * Math.sqrt(i);  // golden-angle spiral
         P[node.id] = {{ x: W / 2 + r * Math.cos(a), y: H / 2 + r * Math.sin(a) }};
@@ -2507,7 +2660,8 @@ def render_knowledge_graph_section(
         for (let i = 0; i < n; i++) {{
           for (let j = i + 1; j < n; j++) {{
             const a = P[nodesArr[i].id], b = P[nodesArr[j].id];
-            const ox = BOX_W + 14 - Math.abs(a.x - b.x), oy = BOX_H + 14 - Math.abs(a.y - b.y);
+            const fa = SZ[nodesArr[i].id], fb = SZ[nodesArr[j].id];
+            const ox = BOX_W * (fa + fb) / 2 + 14 - Math.abs(a.x - b.x), oy = BOX_H * (fa + fb) / 2 + 14 - Math.abs(a.y - b.y);
             if (ox <= 0 || oy <= 0) continue;
             moved = true;
             if (ox < oy) {{ const s = (a.x < b.x ? -1 : 1) * ox / 2; a.x += s; b.x -= s; }}
@@ -2523,24 +2677,25 @@ def render_knowledge_graph_section(
         minX = Math.min(minX, p.x); maxX = Math.max(maxX, p.x);
         minY = Math.min(minY, p.y); maxY = Math.max(maxY, p.y);
       }});
-      const PAD_X = BOX_W / 2 + 12, PAD_TOP = BOX_H / 2 + 34, PAD_BOTTOM = BOX_H / 2 + 12;
+      const PAD_X = BOX_W * 1.25 + 12, PAD_TOP = BOX_H * 1.25 + 34, PAD_BOTTOM = BOX_H * 1.25 + 12;  // room for a 2.5× box
       const SVG_W = Math.max(viewW, maxX - minX + 2 * PAD_X);
       const SVG_H = Math.max(320, maxY - minY + PAD_TOP + PAD_BOTTOM);
       const shiftX = (SVG_W - (maxX - minX)) / 2 - minX, shiftY = PAD_TOP - minY;
       nodesArr.forEach(function(v) {{ P[v.id].x += shiftX; P[v.id].y += shiftY; }});
 
       // An arrow ends on the edge of the target box, not at its centre.
-      const toEdge = function(a, b) {{
+      const toEdge = function(a, b, f) {{
         const dx = b.x - a.x, dy = b.y - a.y;
-        const t = Math.min(dx ? (BOX_W / 2 + 3) / Math.abs(dx) : Infinity, dy ? (BOX_H / 2 + 3) / Math.abs(dy) : Infinity, 1);
+        const t = Math.min(dx ? (BOX_W * f / 2 + 3) / Math.abs(dx) : Infinity, dy ? (BOX_H * f / 2 + 3) / Math.abs(dy) : Infinity, 1);
         return {{ x: b.x - dx * t, y: b.y - dy * t }};
       }};
       const edgesSvg = links.map(function(e) {{
-        const a = P[e.from], b = toEdge(P[e.from], P[e.to]);
-        const stroke = e.dashed ? REPLACED_EDGE : '#475569';
-        return '<line x1="'+a.x+'" y1="'+a.y+'" x2="'+b.x+'" y2="'+b.y+'" stroke="'+stroke+'" stroke-width="1.3"' +
-          (e.dashed ? ' stroke-dasharray="6 4"' : '') +
-          ' marker-end="url(#kg-arrow-'+(e.dashed ? 'amber' : 'grey')+')"><title>'+esc(e.title || '')+'</title></line>';
+        const a = P[e.from], b = toEdge(P[e.from], P[e.to], SZ[e.to] || 1);
+        const stroke = e.edgeColor || '#475569';
+        const amber = e.dashed && !e.touched;
+        return '<line data-eid="'+e.id+'" data-stroke="'+stroke+'" x1="'+a.x+'" y1="'+a.y+'" x2="'+b.x+'" y2="'+b.y+'" stroke="'+stroke+'" stroke-width="1.3"' +
+          (e.touched ? ' stroke-dasharray="3 5"' : e.dashed ? ' stroke-dasharray="6 4"' : '') +
+          ' marker-end="url(#kg-arrow-'+(amber ? 'amber' : 'grey')+')"><title>'+esc(e.title || '')+'</title></line>';
       }}).join('');
 
       const nodesSvg = nodesArr.map(function(node) {{
@@ -2551,10 +2706,12 @@ def render_knowledge_graph_section(
         const sub = node.type + (node.status && node.status !== 'live' ? ' · ' + node.status : '');
         const dashed = node.status === 'proposed' || node.status === 'replaced';
         const textCol = node.status === 'proposed' ? '#4c0519' : '#f8fafc';
-        return '<g class="kg-node" data-id="'+idSafe+'" style="cursor:pointer" opacity="'+(node.status === 'replaced' ? 0.45 : 1)+
-          '" transform="translate('+(p.x - BOX_W / 2)+','+(p.y - BOX_H / 2)+')">' +
+        const f = SZ[node.id] || 1, base = node.status === 'replaced' ? 0.45 : 1;
+        const sw = dashed ? 1.2 : 0.5;
+        return '<g class="kg-node" data-id="'+idSafe+'" data-base="'+base+'" style="cursor:pointer" opacity="'+base+
+          '" transform="translate('+(p.x - BOX_W * f / 2)+','+(p.y - BOX_H * f / 2)+') scale('+f+')">' +
           '<title>'+esc(lab)+'</title>' +
-          '<rect width="'+BOX_W+'" height="'+BOX_H+'" rx="6" fill="'+node.color+'" stroke="#e2e8f0" stroke-width="'+(dashed ? 1.2 : 0.5)+'"' +
+          '<rect data-sw="'+sw+'" width="'+BOX_W+'" height="'+BOX_H+'" rx="6" fill="'+node.color+'" stroke="#e2e8f0" stroke-width="'+sw+'"' +
           (dashed ? ' stroke-dasharray="5 3"' : '') + '/>' +
           '<text x="8" y="16" fill="'+textCol+'" font-size="11" font-family="system-ui">'+(node.emoji || '')+' '+esc(title)+'</text>' +
           '<text x="8" y="31" fill="'+textCol+'" opacity="0.8" font-size="10" font-family="system-ui">'+esc(sub)+'</text></g>';
@@ -2574,11 +2731,12 @@ def render_knowledge_graph_section(
       container.querySelectorAll('.kg-node').forEach(function(g) {{
         g.addEventListener('click', function(ev) {{
           ev.stopPropagation();
-          window.kgShowNode(g.getAttribute('data-id'));
+          onNodeClick(g.getAttribute('data-id'), ev.shiftKey);
         }});
       }});
       const bg = container.querySelector('#kg-svg-bg');
-      if (bg) bg.addEventListener('click', function() {{ window.kgShowNode('__center__'); }});
+      if (bg) bg.addEventListener('click', function() {{ clearTools(true); }});
+      offlinePos = P; offlineSize = SZ;
       // Open the scroll box on the busiest hub (most links), not the top-left corner.
       const degree = {{}};
       links.forEach(function(e) {{ degree[e.from] = (degree[e.from] || 0) + 1; degree[e.to] = (degree[e.to] || 0) + 1; }});
@@ -2611,19 +2769,73 @@ def render_knowledge_graph_section(
       // Hover text for an edge: "<from> links to <to>", with a count when the link repeats.
       const REL_WORDS = {{
         wikilink: 'links to', related: 'is related to',
-        topic: 'holds decision', decision: 'holds decision', replaced_by: 'is replaced by'
+        topic: 'holds decision', decision: 'holds decision', replaced_by: 'is replaced by',
+        touched: 'touched files in'
       }};
       const shortId = id => String(id).split('/').pop();
-      const edgesArr = (GRAPH.edges || []).filter(e => idset.has(e.source) && idset.has(e.target)).map((e,i) => {{
+      // A hidden node (its type unchecked) passes its links through: with concepts hidden,
+      // project -> concept -> decision is drawn as project -> decision ("via orders").
+      const incoming = {{}};
+      // "touched" links (session -> concept) are context, not part of the hierarchy: they do not
+      // pass through, or a hidden concept would link every session to every decision under it.
+      (GRAPH.edges || []).forEach(e => {{
+        if (e.rel !== 'touched') (incoming[e.target] = incoming[e.target] || []).push(e.source);
+      }});
+      const knownIds = new Set((GRAPH.nodes || []).map(n => n.id));
+      const visibleAbove = (start) => {{
+        // Nearest visible nodes above a hidden one, walking up through hidden nodes only.
+        const found = [], seen = new Set([start]), queue = [[start, [start]]];
+        while (queue.length) {{
+          const [id, via] = queue.shift();
+          (incoming[id] || []).forEach(src => {{
+            if (seen.has(src) || !knownIds.has(src)) return;
+            seen.add(src);
+            if (idset.has(src)) found.push({{ id: src, via: via }});
+            else queue.push([src, via.concat([src])]);
+          }});
+        }}
+        return found;
+      }};
+      const drawn = [], pairs = new Set();
+      (GRAPH.edges || []).forEach(e => {{
+        if (!idset.has(e.target)) return;
+        if (idset.has(e.source)) {{ drawn.push({{ e: e, from: e.source, via: [] }}); pairs.add(e.source + '|' + e.target); }}
+      }});
+      (GRAPH.edges || []).forEach(e => {{
+        if (!idset.has(e.target) || idset.has(e.source) || !knownIds.has(e.source)) return;
+        visibleAbove(e.source).forEach(up => {{
+          const key = up.id + '|' + e.target;
+          if (up.id === e.target || pairs.has(key)) return;
+          pairs.add(key);
+          drawn.push({{ e: e, from: up.id, via: up.via }});
+        }});
+      }});
+      const edgesArr = drawn.map((d, i) => {{
+        const e = d.e;
         // Amber dashes: the arrow into a replaced decision and the arrow on to its replacement.
-        const dashed = e.rel === 'replaced_by' || statusById[e.target] === 'replaced';
+        // Grey dashes: a session touched a concept's files.
+        const replacedPath = e.rel === 'replaced_by' || statusById[e.target] === 'replaced';
+        const touched = e.rel === 'touched';
+        const dashed = replacedPath || touched;
+        const edgeColor = replacedPath ? REPLACED_EDGE : touched ? TOUCHED_EDGE : '#475569';
         return {{
-          id: i, from: e.source, to: e.target, arrows: 'to', dashed: dashed, dashes: dashed,
-          color: {{ color: dashed ? REPLACED_EDGE : '#475569' }},
-          title: shortId(e.source) + ' ' + (REL_WORDS[e.rel] || e.rel || 'links to') + ' ' + shortId(e.target) +
-                 (e.count > 1 ? ' (x' + e.count + ')' : '')
+          id: i, from: d.from, to: e.target, arrows: 'to', dashed: dashed, touched: touched,
+          dashes: touched ? [3, 5] : dashed, edgeColor: edgeColor,
+          color: {{ color: edgeColor }},
+          title: shortId(d.from) + ' ' + (REL_WORDS[e.rel] || e.rel || 'links to') + ' ' + shortId(e.target) +
+                 (d.via.length ? ' (via ' + d.via.map(shortId).join(', ') + ', hidden)' : '') +
+                 (e.count > 1 && !d.via.length ? ' (x' + e.count + (touched ? ' files' : '') + ')' : '')
         }};
       }});
+
+      // Size by links (links drawn now, so hidden boxes do not count), then the tools' state.
+      const deg = degreeMap(edgesArr);
+      const maxDeg = Math.max(0, ...Object.values(deg));
+      nodesArr.forEach(n => {{ n.size = sizeFactor(deg[n.id], maxDeg); n.degree = deg[n.id] || 0; }});
+      current = {{ nodes: nodesArr, edges: edgesArr }};
+      egoAnchor = null; visData = null; toolMsg('');
+      const names = document.getElementById('kg-names');
+      if (names) names.innerHTML = nodesArr.map(n => '<option value="'+esc(n.label)+'"></option>').join('');
 
       // Node list ALWAYS works (offline) — icons first for vibe coders
       const list = document.getElementById('kg-nodelist');
@@ -2651,11 +2863,12 @@ def render_knowledge_graph_section(
               borderWidth: dashed ? 1.5 : 0.5,
               shapeProperties: {{ borderDashes: dashed ? [5, 3] : false }},
               opacity: n.status === 'replaced' ? 0.45 : 1,
-              font: {{ color: n.status === 'proposed' ? '#4c0519' : '#f8fafc', size: 12 }},
-              widthConstraint: {{ maximum: 170 }}, margin: 8
+              font: {{ color: n.status === 'proposed' ? '#4c0519' : '#f8fafc', size: Math.round(12 * n.size) }},
+              widthConstraint: {{ maximum: Math.round(170 * n.size) }}, margin: Math.round(8 * n.size)
             }};
           }});
           const data = {{ nodes: new vis.DataSet(visNodes), edges: new vis.DataSet(edgesArr) }};
+          visData = data;
           container.scrollLeft = 0; container.scrollTop = 0;  // the offline view may have scrolled the box
           network = new vis.Network(container, data, {{
             physics: {{ stabilization: true, barnesHut: {{ gravitationalConstant: -12000 }} }},
@@ -2664,15 +2877,44 @@ def render_knowledge_graph_section(
           }});
           network.once('stabilizationIterationsDone', function() {{ network.fit({{ animation: false }}); }});
           network.on('click', function(params) {{
-            if (params.nodes && params.nodes.length) window.kgShowNode(params.nodes[0]);
-            else window.kgShowNode('__center__');
+            const shift = !!(params.event && params.event.srcEvent && params.event.srcEvent.shiftKey);
+            if (params.nodes && params.nodes.length) onNodeClick(params.nodes[0], shift);
+            else clearTools(true);
           }});
         }} catch (err) {{
+          visData = null; network = null;
           drawOfflineSvg(nodesArr, edgesArr);
         }}
       }}
     }}
     document.querySelectorAll('.kg-type').forEach(c => c.addEventListener('change', rebuild));
+    // Graph tools: search, path, ego toggle, clear.
+    const searchBox = document.getElementById('kg-search');
+    const runSearch = () => {{
+      const id = resolveName(searchBox.value);
+      if (!id) {{ toolMsg('No box matches "' + searchBox.value + '".'); return; }}
+      focusNode(id);
+      onNodeClick(id, false);
+    }};
+    if (searchBox) {{
+      searchBox.addEventListener('change', runSearch);
+      searchBox.addEventListener('keydown', ev => {{ if (ev.key === 'Enter') {{ ev.preventDefault(); runSearch(); }} }});
+    }}
+    const pathBtn = document.getElementById('kg-path-go');
+    if (pathBtn) pathBtn.addEventListener('click', () => {{
+      const a = resolveName(document.getElementById('kg-path-from').value);
+      const b = resolveName(document.getElementById('kg-path-to').value);
+      if (!a || !b) {{ toolMsg('Pick both ends of the path (type a name, choose from the list).'); return; }}
+      egoAnchor = a;
+      showPath(a, b);
+    }});
+    const clearBtn = document.getElementById('kg-clear');
+    if (clearBtn) clearBtn.addEventListener('click', () => clearTools(false));
+    const egoBox = document.getElementById('kg-ego');
+    if (egoBox) egoBox.addEventListener('change', () => {{
+      if (egoBox.checked && egoAnchor) onNodeClick(egoAnchor, false); else {{ applyHighlight(null); toolMsg(''); }}
+    }});
+
     try {{
       rebuild();
       window.kgShowNode('__center__');

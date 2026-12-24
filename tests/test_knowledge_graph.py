@@ -431,6 +431,33 @@ class TestHubs(unittest.TestCase):
         self.assertNotIn("decisions/wardrobe-P2", nodes)  # closed proposals stay hidden
         self.assertIn(("projects/wardrobe", "decisions/wardrobe-P1", "decision"), self._keys(g))
 
+    def test_session_links_to_concepts_its_files_touched(self):
+        hub = "---\ntype: project\nname: wardrobe\n---\n# w\n"
+        with tempfile.TemporaryDirectory() as td:
+            vault = self._vault(td, hub)
+            (vault / "concepts" / "wardrobe-orders.md").write_text(
+                "---\ntype: concept\nproject: wardrobe\n---\n# orders\n[[projects/wardrobe]]\n\n## Files\n"
+                "- `src/orders/totals.py` — 2026-12-23\n- `src/orders/tax.py` — 2026-12-23\n", encoding="utf-8")
+            (vault / "concepts" / "wardrobe-auth.md").write_text(
+                "---\ntype: concept\nproject: wardrobe\n---\n# auth\n[[projects/wardrobe]]\n\n## Files\n"
+                "- `src/auth/login.py` — 2026-12-23\n", encoding="utf-8")
+            # another project with the same folder layout: must not be linked
+            (vault / "concepts" / "other-orders.md").write_text(
+                "---\ntype: concept\nproject: other\n---\n# orders\n\n## Files\n"
+                "- `src/orders/totals.py` — 2026-12-23\n", encoding="utf-8")
+            (vault / "sessions" / "2026-12-12-wardrobe.md").write_text(
+                "---\ntype: session\nproject: wardrobe\n---\n[[projects/wardrobe]]\n"
+                "## Session Entry — 10:00\n### Top files\n"
+                "- `C:\\code\\wardrobe\\src\\orders\\totals.py`\n- `C:\\code\\wardrobe\\README.md`\n"
+                "### Commit tip\n- `abc123 not a file`\n"
+                "## Session Entry — 11:00\n### Top files\n"
+                "- `c:/code/wardrobe/src/orders/totals.py`\n- `C:\\code\\wardrobe\\src\\orders\\tax.py`\n",
+                encoding="utf-8")
+            g = self._build(vault)
+        touched = {(e["source"], e["target"]): e["count"] for e in g["edges"] if e["rel"] == "touched"}
+        # totals.py written twice (two spellings) counts once; tax.py once; auth untouched; other project never
+        self.assertEqual(touched, {("sessions/2026-12-12-wardrobe", "concepts/wardrobe-orders"): 2})
+
     def test_dashboard_page_draws_hubs(self):
         hub = "---\ntype: project\nname: wardrobe\n---\n# w\n"
         with tempfile.TemporaryDirectory() as td:
@@ -441,7 +468,11 @@ class TestHubs(unittest.TestCase):
         html = dashboard.render_knowledge_graph_section(g)
         for piece in ("barnesHut", "REPLACED_EDGE", "proposal: '#fda4af'",
                       "e.rel === 'replaced_by' || statusById[e.target] === 'replaced'",
-                      "Hub map"):
+                      "Hub map",
+                      "visibleAbove", "', hidden)'", "TOUCHED_EDGE", "e.rel !== 'touched'",
+                      # graph tools: size by links, ego mode, search, path
+                      'id="kg-search"', 'id="kg-ego"', 'id="kg-path-go"', "function shortestPath",
+                      "const sizeFactor", "onNodeClick(", "data-eid="):  # unchecked types pass their links through
             self.assertIn(piece, html)
         self.assertNotIn("hierarchical", html)
 

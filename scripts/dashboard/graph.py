@@ -50,6 +50,28 @@ HIDDEN_PROPOSALS = {"confirmed", "rejected", "expired"}  # proposal notes not dr
 _CHILD_OF_PROJECT = {"concept", "session", "decision"}
 
 
+_TOP_FILE_RE = re.compile(r"^- `([^`]+)`")
+
+
+def _note_files(text: str, heading: str) -> list[str]:
+    """Paths listed as "- `path`" under every "### <heading>" / "## <heading>" in a note."""
+    out: list[str] = []
+    take = False
+    for line in text.splitlines():
+        if line.startswith("#"):
+            take = line.lstrip("#").strip().lower() == heading.lower()
+            continue
+        if take:
+            m = _TOP_FILE_RE.match(line.strip())
+            if m:
+                out.append(m.group(1).strip())
+    return out
+
+
+def _norm_path(path: str) -> str:
+    return re.sub(r"/+", "/", path.replace("\\", "/").strip()).casefold()
+
+
 def _meta_list(raw: str) -> list[str]:
     """'[orders, api]' / 'D1, D2' → ['orders', 'api'] / ['D1', 'D2']."""
     return [p.strip() for p in (raw or "").strip("[]").split(",") if p.strip()]
@@ -240,6 +262,9 @@ def build_graph(project_filter: str | None = None, session_days: int | None = 30
     # Decision notes written by decision.py: their edges come from front matter (below),
     # not from the wikilinks in the note body.
     decision_meta: dict[str, dict] = {}
+    # For session -> concept links: files a session wrote, files a concept lists.
+    session_files: dict[str, tuple[str, list[str]]] = {}
+    concept_files: dict[str, tuple[str, list[str]]] = {}
 
     def add_node(
         nid: str,
@@ -326,6 +351,10 @@ def build_graph(project_filter: str | None = None, session_days: int | None = 30
                 icon=meta.get("icon"),
             )
             note_ids.add(rel_id)
+            if ntype_final == "session":
+                session_files[rel_id] = ((meta.get("project") or "").strip(), _note_files(body, "Top files"))
+            elif ntype_final == "concept":
+                concept_files[rel_id] = ((meta.get("project") or "").strip(), _note_files(body, "Files"))
             structured = ntype_final == "decision" and bool(meta.get("project"))
             if ntype_final == "decision":
                 nodes[rel_id]["status"] = (meta.get("status") or "live").strip()
@@ -400,6 +429,7 @@ def build_graph(project_filter: str | None = None, session_days: int | None = 30
             known.add(repo["name"].casefold())
 
     _add_decision_edges(nodes, edges, decision_meta, note_ids, add_node)
+    _add_session_concept_edges(edges, session_files, concept_files)
 
     # Attach vibe-coder icons (data-URI + emoji) for dashboard / exporters
     # icons.py sits next to this file (it was kg_icons.py before the dashboard/ move).
@@ -431,6 +461,29 @@ def build_graph(project_filter: str | None = None, session_days: int | None = 30
         "dangling": dangling,
         "pending_concepts": pending,
     }
+
+
+def _add_session_concept_edges(edges: list, session_files: dict, concept_files: dict) -> None:
+    """session -> concept ("touched") when a file the session wrote is one the concept lists.
+
+    Session notes hold absolute paths; concept notes hold paths relative to the project
+    (src/orders/helpers.py), so a match is "the session path ends with /<concept path>".
+    Only concepts of the session's own project (the `project:` of both notes) count, so two
+    projects with a src/orders/ folder do not get each other's sessions. One edge per
+    matching file; identical edges are merged later, so the count says how many files.
+    """
+    if not session_files or not concept_files:
+        return
+    for sid, (sproj, files) in session_files.items():
+        if not sproj:
+            continue
+        mine = [(cid, cfiles) for cid, (cproj, cfiles) in concept_files.items()
+                if cproj.casefold() == sproj.casefold()]
+        for norm in dict.fromkeys(_norm_path(f) for f in files):  # one per file, however spelled
+            path = "/" + norm.lstrip("/")
+            for cid, cfiles in mine:
+                if any(path.endswith("/" + _norm_path(c).lstrip("/")) for c in cfiles):
+                    edges.append({"source": sid, "target": cid, "rel": "touched"})
 
 
 def _add_decision_edges(nodes: dict, edges: list, decision_meta: dict, note_ids: set, add_node) -> None:
