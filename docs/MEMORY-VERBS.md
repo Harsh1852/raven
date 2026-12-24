@@ -65,7 +65,7 @@ A decision can name the topics it is about: the same names concept notes use (`o
 
 **Which file topics count** (commits, `--infer-topics`, `--files` and turns). Each file with a topic counts once. `docs` and `tests` (what `topics.py` gives READMEs, changelogs, `docs/`, `test_*`, `*.spec.*`, `tests/`, …) are padding when their files are **at most half** of the files with a topic: then they are dropped. When they are more than half they stay, and when they are the only topics they stay. The rest is ranked by file count (ties in file order), at most 3. For a turn, the result must be a single topic. Examples: 5 orders + 1 test + README → `orders`; 1 orders + 4 docs + 3 tests → `docs, tests, orders`; only docs → `docs`; `src/orders/x.py` + `README.md` → `orders` (exactly half is dropped); orders + auth + deploy in one turn → no topic. An explicit `--topic docs` or `--topic tests` is always kept.
 
-The hub line is the record (`· topics: orders, api`, on D and P lines). The decision note gets `topics: [orders, api]` in its front matter and a `Topic: [[concepts/<project>-orders]]` line per topic, which is all the vault graph needs for a decision → concept edge. The concept note may not exist yet (it is written once 2 files of the topic were written), so the link can point at a note that comes later.
+The hub line is the record (`· topics: orders, api`, on D and P lines). The decision note gets `topics: [orders, api]` in its front matter and a `Topic: [[concepts/<project>-orders]]` line per topic, which is all the vault graph needs for a concept → decision arrow. The concept note may not exist yet (it is written once 2 files of the topic were written), so the link can point at a note that comes later; until then the graph hangs the decision from its project.
 
 **Backfill:** `decision.py export --infer-topics [--dry-run]` adds topics to lines (live and replaced) that have a `src:` commit and no topics, from that commit's files. It never overwrites topics, prints every line it changes (`- old` / `+ new`), works on one project (not with `--all-projects`), backs up the hub like any write, and then rewrites the notes. With `--dry-run` it only prints.
 
@@ -102,7 +102,7 @@ Replaces [[decisions/<project>-D1]]
 - **Never deleted.** A note whose hub line is gone is listed by `export` and left alone.
 - The note text goes through the same secret masking as the hub line. If masking is unavailable, no note is written.
 - If the hub line was written but a note was not, `decision.py` still exits 0 and prints the `export` command to run.
-- Only the newer note links to the older one, so the graph draws one edge per replacement.
+- Only the newer note links to the older one, so the graph draws one arrow per replacement (old → new).
 - `knowledge-extract.py` no longer writes decision stubs: decisions are recorded only through `decision.py`, when the user asks.
 
 ## Proposed decisions (agent rule + phrase rules, asked once)
@@ -139,7 +139,7 @@ The phrase rules read only your prompts not read before (per session, `.raven/me
 
 **Hub lock:** the Stop hooks that rewrite the hub (`obsidian-log` via `update_hub_recent_session`, `knowledge-extract`, and `decision.py`) do read-change-write under `vault_common.hub_lock` (a lock file in `projects/.locks/`; wait up to 5 s; a lock older than 60 s is from a crashed writer and is taken over). A writer that cannot get the lock skips its write that turn; the phrase rules then read the same prompts again next turn.
 
-**Elsewhere:** the card shows up to 3 open proposals under `## Unconfirmed decisions`. Search labels them `decision (proposed)` / `proposal (closed)`. The graph draws open ones as `P<n> (proposed) · …` and hides closed ones.
+**Elsewhere:** the card shows up to 3 open proposals under `## Unconfirmed decisions`. Search labels them `decision (proposed)` / `proposal (closed)`. The graph draws open ones as `P<n> (proposed) · …` in light rose with a dashed outline, and hides closed ones.
 
 **Settings** (`.raven/decisions.json`):
 
@@ -250,8 +250,13 @@ Concepts are the topic areas a project's sessions work in. They are written auto
 
 The vault graph (`scripts/dashboard/graph.py`, shown on the dashboard) is built from the notes in `~/RavenVault` each time. Agents do not read it, and memory search does not use it. It reads the hubs and writes nothing to them.
 
-- **Decisions:** decision nodes come only from note files in `~/RavenVault/decisions/*.md` (same as main), linked by the wikilinks inside them. The graph does not parse hub lines itself; it shows them through the notes `decision.py` writes (see "The decision note").
-- **Broken links:** `python3 scripts/dashboard/graph.py --check-links` prints links whose target note does not exist (checked on disk, so old sessions outside the 30-day window are not reported). It writes nothing and always exits 0. The JSON export carries the same list as `dangling`. A decision's topic link to `concepts/<project>-<topic>` whose concept note is not written yet is not broken: the concept appears once 2 files of the topic were written. Such links are listed apart as `pending concepts: N` (JSON: `pending_concepts`); the graph still shows the stub node.
+- **Decisions:** decision nodes come only from note files in `~/RavenVault/decisions/*.md` (same as main). The graph does not parse hub lines itself; it shows them through the notes `decision.py` writes (see "The decision note"). For those notes the arrows come from the front matter (`project`, `topics`, `replaces`), not from the links in the note body:
+  - **concept → decision** for each topic whose concept note exists;
+  - **project → decision** when none does (no topics, or the concepts are not written yet). A project points only at decisions no concept holds;
+  - **old → new** (`replaced_by`) for each decision a note replaces.
+- **Hubs:** a project points at its concepts, its sessions and the decisions no concept holds; a concept points at its decisions. A concept's or session's link to its project is drawn project → note. The dashboard places the boxes with a force layout (vis-network physics when the CDN loads, a small built-in version offline), so each project and concept sits among the boxes it points at. There are no fixed rows; the arrangement can shift a little between loads online. Decision nodes carry `status` (`live`, `replaced`, `proposed`) in the JSON.
+- **Styling:** a replaced decision is faded. The arrow into it (from its concept or project) and the arrow from it to the decision that replaced it are amber dashes, so its whole path reads as one trail. Open proposals are light rose with a dashed outline. Sessions are shown; the type checkboxes hide any kind.
+- **Broken links:** `python3 scripts/dashboard/graph.py --check-links` prints links whose target note does not exist (checked on disk, so old sessions outside the 30-day window are not reported). It writes nothing and always exits 0. The JSON export carries the same list as `dangling`. A decision's topic link to `concepts/<project>-<topic>` whose concept note is not written yet is not broken: the concept appears once 2 files of the topic were written. Such links are listed apart as `pending concepts: N` (JSON: `pending_concepts`); the graph draws no node for the missing concept and hangs the decision from its project.
 
 ## Not covered
 

@@ -86,7 +86,17 @@ class TestGraphBuild(unittest.TestCase):
                     "sessions/2026-08-03-fin-processor",
                 },
             )
-            self.assertEqual(len(g["edges"]), 6)
+            # Block flow: every arrow runs down from the project. A concept's link up to the
+            # project and the hub's link down to it merge into one edge (count 2).
+            self.assertEqual(
+                {(e["source"], e["target"]): e["count"] for e in g["edges"]},
+                {
+                    ("projects/fin-processor", "concepts/workspace"): 2,
+                    ("projects/fin-processor", "concepts/cards"): 2,
+                    ("projects/fin-processor", "decisions/adr-1"): 1,
+                    ("projects/fin-processor", "sessions/2026-08-03-fin-processor"): 1,
+                },
+            )
 
 
 HUB_WITH_DECISIONS = (
@@ -133,7 +143,7 @@ class TestDecisionGraph(unittest.TestCase):
                 "---\ntype: session\n---\n" + "[[projects/wardrobe]]\n" * 5, encoding="utf-8"
             )
             g = self._build(vault)
-        same = [e for e in g["edges"] if e["source"] == "sessions/2026-12-12-wardrobe" and e["target"] == "projects/wardrobe"]
+        same = [e for e in g["edges"] if e["source"] == "projects/wardrobe" and e["target"] == "sessions/2026-12-12-wardrobe"]
         self.assertEqual(len(same), 1)
         self.assertEqual(same[0]["count"], 5)
         self.assertEqual(len(g["edges"]), len(self._keys(g)))
@@ -148,7 +158,7 @@ class TestDecisionGraph(unittest.TestCase):
         )
         return vault
 
-    def test_decision_note_topic_link_gives_a_decision_to_concept_edge(self):
+    def test_decision_with_a_written_concept_hangs_from_the_concept(self):
         sys.path.insert(0, str(ROOT / "scripts" / "memory"))
         import decision as dec
         hub = "---\ntype: project\nname: wardrobe\n---\n# w\n"
@@ -160,8 +170,9 @@ class TestDecisionGraph(unittest.TestCase):
             (vault / "concepts" / "wardrobe-orders.md").write_text(
                 "---\ntype: concept\nproject: wardrobe\n---\n# orders\n[[projects/wardrobe]]\n", encoding="utf-8")
             g = self._build(vault)
-        self.assertIn(("decisions/wardrobe-D1", "concepts/wardrobe-orders", "wikilink"), self._keys(g))
-        self.assertIn(("decisions/wardrobe-D1", "projects/wardrobe", "wikilink"), self._keys(g))
+        self.assertIn(("concepts/wardrobe-orders", "decisions/wardrobe-D1", "topic"), self._keys(g))
+        # a concept holds it, so the project does not point at it
+        self.assertFalse([k for k in self._keys(g) if k[1] == "decisions/wardrobe-D1" and k[0].startswith("projects/")])
 
     def test_topic_links_to_unwritten_concepts_are_pending_not_broken(self):
         sys.path.insert(0, str(ROOT / "scripts" / "memory"))
@@ -177,7 +188,8 @@ class TestDecisionGraph(unittest.TestCase):
         self.assertEqual([r["target"] for r in g["dangling"]], ["concepts/nowhere"])   # real ones stay
         self.assertEqual(sorted(r["target"] for r in g["pending_concepts"]),
                          ["concepts/wardrobe-api", "concepts/wardrobe-orders"])
-        self.assertIn("concepts/wardrobe-orders", {n["id"] for n in g["nodes"]})       # stub kept
+        self.assertNotIn("concepts/wardrobe-orders", {n["id"] for n in g["nodes"]})    # no stub node
+        self.assertIn(("projects/wardrobe", "decisions/wardrobe-D1", "decision"), self._keys(g))
         text = knowledge_graph.format_dangling(g)
         self.assertIn("1 broken link(s)", text)
         self.assertIn("pending concepts: 2 decision topic link(s) to 2 concept note(s) not written yet", text)
@@ -207,8 +219,8 @@ class TestDecisionGraph(unittest.TestCase):
                     dec.render_note("wardrobe", row), encoding="utf-8")
             g = self._build(vault)
         keys = self._keys(g)
-        self.assertIn(("decisions/wardrobe-D3", "decisions/wardrobe-D1", "wikilink"), keys)
-        self.assertIn(("decisions/wardrobe-D3", "decisions/wardrobe-D2", "wikilink"), keys)
+        self.assertIn(("decisions/wardrobe-D1", "decisions/wardrobe-D3", "replaced_by"), keys)
+        self.assertIn(("decisions/wardrobe-D2", "decisions/wardrobe-D3", "replaced_by"), keys)
 
     def test_hub_decision_lines_make_no_nodes(self):
         # As on main: "## Key decisions" lines feed the memory card, not the graph.
@@ -234,7 +246,7 @@ class TestDecisionGraph(unittest.TestCase):
         self.assertEqual(node["type"], "decision")
         self.assertEqual(node["label"], "use postgres")
         self.assertIn(
-            ("decisions/wardrobe-2026-12-12-session", "projects/wardrobe", "wikilink"), self._keys(g)
+            ("projects/wardrobe", "decisions/wardrobe-2026-12-12-session", "decision"), self._keys(g)
         )
 
     def test_notes_written_by_decision_py_become_nodes_with_a_replaces_edge(self):
@@ -248,8 +260,8 @@ class TestDecisionGraph(unittest.TestCase):
         nodes = {n["id"]: n for n in g["nodes"]}
         self.assertEqual(nodes["decisions/wardrobe-D2"]["type"], "decision")
         self.assertTrue(nodes["decisions/wardrobe-D2"]["label"].startswith("D2 · now use postgres"))
-        self.assertIn(("decisions/wardrobe-D2", "decisions/wardrobe-D1", "wikilink"), self._keys(g))
-        self.assertIn(("decisions/wardrobe-D1", "projects/wardrobe", "wikilink"), self._keys(g))
+        self.assertIn(("decisions/wardrobe-D1", "decisions/wardrobe-D2", "replaced_by"), self._keys(g))
+        self.assertIn(("projects/wardrobe", "decisions/wardrobe-D1", "decision"), self._keys(g))
         self.assertEqual(g["dangling"], [])
 
     def test_concept_notes_from_knowledge_extract_link_to_their_project(self):
@@ -270,7 +282,7 @@ class TestDecisionGraph(unittest.TestCase):
             g = self._build(vault)
         node = {n["id"]: n for n in g["nodes"]}["concepts/wardrobe-auth"]
         self.assertEqual((node["type"], node["label"], node["icon"]), ("concept", "auth (wardrobe)", "login"))
-        self.assertIn(("concepts/wardrobe-auth", "projects/wardrobe", "wikilink"), self._keys(g))
+        self.assertIn(("projects/wardrobe", "concepts/wardrobe-auth", "wikilink"), self._keys(g))
 
     def test_old_session_link_is_not_broken_but_missing_note_is(self):
         hub = (
@@ -317,7 +329,7 @@ class TestDecisionGraph(unittest.TestCase):
         ids = {n["id"] for n in g["nodes"]}
         self.assertFalse([e for e in g["edges"] if e["source"] == e["target"]])
         self.assertFalse([e for e in g["edges"] if e["target"] not in ids])
-        self.assertIn(("concepts/login-flow", "projects/wardrobe", "related"), self._keys(g))
+        self.assertIn(("projects/wardrobe", "concepts/login-flow", "related"), self._keys(g))
         self.assertNotIn("[[projects/wardrobe]]", ids)
         self.assertEqual(
             g["dangling"], [{"source": "concepts/login-flow", "target": "concepts/ghost"}]
@@ -332,6 +344,106 @@ class TestDecisionGraph(unittest.TestCase):
             self.assertTrue(n.get("icon_data_uri", "").startswith("data:image/svg+xml"))
         self.assertEqual(nodes["projects/wardrobe"]["icon"], "project")
         self.assertEqual(nodes["concepts/login-flow"]["icon"], "login")
+
+
+class TestHubs(unittest.TestCase):
+    """The vault graph as hubs: a project or concept points at what it holds; replaced paths marked."""
+
+    _build = TestDecisionGraph._build
+    _vault = TestDecisionGraph._vault
+    _keys = staticmethod(TestDecisionGraph._keys)
+
+    def _note(self, vault: Path, **row):
+        sys.path.insert(0, str(ROOT / "scripts" / "memory"))
+        import decision as dec
+        base = dict(date="2026-12-23", text="t", src=None, replaces=None, struck=False,
+                    replaced_by=None, from_proposal=None, topics=[])
+        base.update(row)
+        (vault / "decisions" / f"wardrobe-D{base['id']}.md").write_text(
+            dec.render_note("wardrobe", base), encoding="utf-8")
+
+    def _concept(self, vault: Path, topic: str):
+        (vault / "concepts" / f"wardrobe-{topic}.md").write_text(
+            f"---\ntype: concept\nproject: wardrobe\n---\n# {topic}\n[[projects/wardrobe]]\n",
+            encoding="utf-8")
+
+    def test_replacement_chain_and_parents(self):
+        hub = "---\ntype: project\nname: wardrobe\n---\n# w\n"
+        with tempfile.TemporaryDirectory() as td:
+            vault = self._vault(td, hub)
+            self._concept(vault, "orders")
+            self._note(vault, id=1, struck=True, replaced_by=2, topics=["orders"])
+            self._note(vault, id=2, replaces=1, topics=["orders"])
+            self._note(vault, id=3, replaces=2, struck=True, replaced_by=4)
+            self._note(vault, id=4, replaces=3)
+            g = self._build(vault)
+        nodes = {n["id"]: n for n in g["nodes"]}
+        self.assertFalse([n for n in nodes.values() if "level" in n])  # no rows
+        self.assertEqual(nodes["decisions/wardrobe-D1"]["status"], "replaced")
+        self.assertEqual(nodes["decisions/wardrobe-D2"]["status"], "live")
+        keys = self._keys(g)
+        self.assertIn(("concepts/wardrobe-orders", "decisions/wardrobe-D1", "topic"), keys)
+        self.assertIn(("decisions/wardrobe-D1", "decisions/wardrobe-D2", "replaced_by"), keys)
+        self.assertIn(("projects/wardrobe", "decisions/wardrobe-D3", "decision"), keys)
+        self.assertIn(("decisions/wardrobe-D3", "decisions/wardrobe-D4", "replaced_by"), keys)
+        self.assertIn(("projects/wardrobe", "concepts/wardrobe-orders", "wikilink"), keys)
+        self.assertIn(("projects/wardrobe", "sessions/2026-12-12-wardrobe", "wikilink"), keys)
+        # the concept holds D1 and D2, so the project does not point at them
+        self.assertNotIn(("projects/wardrobe", "decisions/wardrobe-D1", "decision"), keys)
+        self.assertNotIn(("projects/wardrobe", "decisions/wardrobe-D2", "decision"), keys)
+
+    def test_one_written_concept_is_enough(self):
+        hub = "---\ntype: project\nname: wardrobe\n---\n# w\n"
+        with tempfile.TemporaryDirectory() as td:
+            vault = self._vault(td, hub)
+            self._concept(vault, "orders")
+            self._note(vault, id=1, topics=["orders", "api"])  # api concept not written yet
+            g = self._build(vault)
+        into = {k for k in self._keys(g) if k[1] == "decisions/wardrobe-D1"}
+        self.assertEqual(into, {("concepts/wardrobe-orders", "decisions/wardrobe-D1", "topic")})
+        self.assertEqual([r["target"] for r in g["pending_concepts"]], ["concepts/wardrobe-api"])
+
+    def test_hub_link_to_a_decision_is_dropped_when_a_concept_holds_it(self):
+        hub = "---\ntype: project\nname: wardrobe\n---\n# w\n[[decisions/wardrobe-D1]]\n"
+        with tempfile.TemporaryDirectory() as td:
+            vault = self._vault(td, hub)
+            self._concept(vault, "orders")
+            self._note(vault, id=1, topics=["orders"])
+            g = self._build(vault)
+        self.assertFalse([k for k in self._keys(g)
+                          if k[0] == "projects/wardrobe" and k[1] == "decisions/wardrobe-D1"])
+
+    def test_open_proposal_is_shown_with_its_status(self):
+        hub = "---\ntype: project\nname: wardrobe\n---\n# w\n"
+        with tempfile.TemporaryDirectory() as td:
+            vault = self._vault(td, hub)
+            (vault / "decisions" / "wardrobe-P1.md").write_text(
+                "---\ntype: decision\nname: \"P1 (proposed) · keep logs\"\nproject: wardrobe\nid: P1\n"
+                "status: proposed\nsource: hub-key-decisions\n---\n# P1\n[[projects/wardrobe]]\n",
+                encoding="utf-8")
+            (vault / "decisions" / "wardrobe-P2.md").write_text(
+                "---\ntype: decision\nproject: wardrobe\nid: P2\nstatus: rejected\n"
+                "source: hub-key-decisions\n---\n# P2\n[[projects/wardrobe]]\n",
+                encoding="utf-8")
+            g = self._build(vault)
+        nodes = {n["id"]: n for n in g["nodes"]}
+        self.assertEqual(nodes["decisions/wardrobe-P1"]["status"], "proposed")
+        self.assertNotIn("decisions/wardrobe-P2", nodes)  # closed proposals stay hidden
+        self.assertIn(("projects/wardrobe", "decisions/wardrobe-P1", "decision"), self._keys(g))
+
+    def test_dashboard_page_draws_hubs(self):
+        hub = "---\ntype: project\nname: wardrobe\n---\n# w\n"
+        with tempfile.TemporaryDirectory() as td:
+            vault = self._vault(td, hub)
+            self._note(vault, id=1, struck=True, replaced_by=2)
+            self._note(vault, id=2, replaces=1)
+            g = self._build(vault)
+        html = dashboard.render_knowledge_graph_section(g)
+        for piece in ("barnesHut", "REPLACED_EDGE", "proposal: '#fda4af'",
+                      "e.rel === 'replaced_by' || statusById[e.target] === 'replaced'",
+                      "Hub map"):
+            self.assertIn(piece, html)
+        self.assertNotIn("hierarchical", html)
 
 
 class TestIcons(unittest.TestCase):

@@ -43,6 +43,17 @@ from vault_common import (  # noqa: E402
 
 HIDDEN_PROPOSALS = {"confirmed", "rejected", "expired"}  # proposal notes not drawn
 
+# Hubs: a project points at its concepts, sessions and the decisions no concept holds; a
+# concept points at its decisions. Notes that sit under a project: their [[projects/x]]
+# link is drawn project -> note.
+# (Decision notes from decision.py get their edges from front matter; this covers older ones.)
+_CHILD_OF_PROJECT = {"concept", "session", "decision"}
+
+
+def _meta_list(raw: str) -> list[str]:
+    """'[orders, api]' / 'D1, D2' → ['orders', 'api'] / ['D1', 'D2']."""
+    return [p.strip() for p in (raw or "").strip("[]").split(",") if p.strip()]
+
 # Decision nodes come only from note files in decisions/, as on main. The
 # "## Key decisions" lines in project hubs feed the memory card, not the graph.
 TYPE_DIRS = {
@@ -225,6 +236,10 @@ def build_graph(project_filter: str | None = None, session_days: int | None = 30
     # written only once 2 files of the topic were written, so such links are "pending",
     # not broken.
     topic_links: set[tuple[str, str]] = set()
+    note_ids: set[str] = set()  # nodes read from a real note (not link stubs)
+    # Decision notes written by decision.py: their edges come from front matter (below),
+    # not from the wikilinks in the note body.
+    decision_meta: dict[str, dict] = {}
 
     def add_node(
         nid: str,
@@ -310,6 +325,16 @@ def build_graph(project_filter: str | None = None, session_days: int | None = 30
                 tags=tags or [ntype_final],
                 icon=meta.get("icon"),
             )
+            note_ids.add(rel_id)
+            structured = ntype_final == "decision" and bool(meta.get("project"))
+            if ntype_final == "decision":
+                nodes[rel_id]["status"] = (meta.get("status") or "live").strip()
+            if structured:
+                decision_meta[rel_id] = {
+                    "project": meta["project"].strip(),
+                    "topics": _meta_list(meta.get("topics", "")),
+                    "replaces": _meta_list(meta.get("replaces", "")),
+                }
             for link in extract_wikilinks(text):
                 target = _node_id(link)
                 if not target:
@@ -320,7 +345,13 @@ def build_graph(project_filter: str | None = None, session_days: int | None = 30
                 link_refs.append((rel_id, target))
                 if target == rel_id:  # a note linking to itself is not an edge
                     continue
+                if structured and target.startswith(("projects/", "concepts/", "decisions/")):
+                    continue  # drawn from front matter after the scan
                 ensure_stub(target)
+                if ntype_final in _CHILD_OF_PROJECT and target.startswith("projects/"):
+                    # block flow: the project is above its concepts and sessions
+                    edges.append({"source": target, "target": rel_id, "rel": "wikilink"})
+                    continue
                 edges.append(
                     {"source": rel_id, "target": target, "rel": "wikilink"}
                 )
@@ -334,6 +365,9 @@ def build_graph(project_filter: str | None = None, session_days: int | None = 30
                     if t == rel_id:
                         continue
                     ensure_stub(t)  # same as wikilinks: every edge end is a node
+                    if ntype_final in _CHILD_OF_PROJECT and t.startswith("projects/"):
+                        edges.append({"source": t, "target": rel_id, "rel": "related"})
+                        continue
                     edges.append(
                         {"source": rel_id, "target": t, "rel": "related"}
                     )
@@ -365,6 +399,8 @@ def build_graph(project_filter: str | None = None, session_days: int | None = 30
             )
             known.add(repo["name"].casefold())
 
+    _add_decision_edges(nodes, edges, decision_meta, note_ids, add_node)
+
     # Attach vibe-coder icons (data-URI + emoji) for dashboard / exporters
     # icons.py sits next to this file (it was kg_icons.py before the dashboard/ move).
     try:
@@ -395,6 +431,42 @@ def build_graph(project_filter: str | None = None, session_days: int | None = 30
         "dangling": dangling,
         "pending_concepts": pending,
     }
+
+
+def _add_decision_edges(nodes: dict, edges: list, decision_meta: dict, note_ids: set, add_node) -> None:
+    """Edges for decision notes written by decision.py, from their front matter.
+
+    - concept -> decision for each topic whose concept note exists;
+    - project -> decision when none does (no topics, or the concepts are not written yet);
+    - old -> new ("replaced_by") for each decision the note replaces.
+    Any other edge between a project and such a decision is dropped, so a project points
+    only at the decisions no concept holds.
+    """
+    if not decision_meta:
+        return
+    edges[:] = [
+        e for e in edges
+        if not (e["target"] in decision_meta and e["source"].startswith("projects/"))
+        and not (e["source"] in decision_meta and e["target"].startswith("projects/"))
+    ]
+    for did, dm in decision_meta.items():
+        proj = dm["project"]
+        parents = [
+            cid for cid in (f"concepts/{proj}-{t}" for t in dm["topics"])
+            if cid in note_ids and nodes.get(cid, {}).get("type") == "concept"
+        ]
+        if parents:
+            for cid in parents:
+                edges.append({"source": cid, "target": did, "rel": "topic"})
+        else:
+            pid = f"projects/{proj}"
+            if pid not in nodes:
+                add_node(pid, "project", f"{pid}.md", label=proj)
+            edges.append({"source": pid, "target": did, "rel": "decision"})
+        for old in dm["replaces"]:
+            oid = f"decisions/{proj}-{old}"
+            if oid in nodes and oid != did:
+                edges.append({"source": oid, "target": did, "rel": "replaced_by"})
 
 
 def format_dangling(graph: dict) -> str:
