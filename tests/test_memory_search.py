@@ -543,10 +543,28 @@ class TestRelated(SearchBase):
     def test_decision_limit_and_more_marker(self):
         self.seed_related(n_orders=11)
         _, out, _ = self.rel("--related", "orders")
-        self.assertEqual(sum(1 for ln in out.splitlines() if re.match(r"^  D\d+  ", ln)), 8)
+        self.assertEqual(sum(1 for ln in out.splitlines() if re.match(r"^  D\d+  ", ln)), 11)
+        self.assertNotIn("more; use --limit", out)
+        _, out, _ = self.rel("--related", "orders", "--limit", "8")
         self.assertIn("  (+3 more; use --limit)", out)
         _, out, _ = self.rel("--related", "orders", "--limit", "20")
         self.assertNotIn("more; use --limit", out)
+
+    def test_about_ranks_matching_old_decision_first(self):
+        self.seed_related(n_orders=11)
+        hub = self.projects / f"{PROJECT}.md"
+        text = hub.read_text(encoding="utf-8").replace(
+            "orders rule 2 · topics: orders", "cancelled orders are never hard-deleted · topics: orders")
+        self.write(hub, text)
+        _, out, _ = self.rel("--related", "orders", "--about", "hard-delete old cancelled orders", "--limit", "3")
+        first = [ln for ln in out.splitlines() if re.match(r"^  D\d+  ", ln)][0]
+        self.assertTrue(first.startswith("  D2  "), out)
+        self.assertIn("[matches: hard, delete, cancelled, orders]", first)
+
+    def test_about_without_related_is_refused(self):
+        rc, _, err = self.rel("words", "--about", "x")
+        self.assertEqual(rc, 2)
+        self.assertIn("--about goes with --related", err)
 
     def test_sessions_limit(self):
         self.seed_related()

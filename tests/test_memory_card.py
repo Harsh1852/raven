@@ -115,7 +115,7 @@ class TestMemoryCard(unittest.TestCase):
         rules = text[text.index("## Agent rules"):].rstrip()
         # about 1,250 before H0; the path adds its length; H3's related check adds about 210
         # + the open-questions clause and --supersedes D<n>[,D<m>] (branch fixes)
-        self.assertLess(len(rules) - len(here), 1230)
+        self.assertLess(len(rules) - len(here), 1320)
         # the Scripts line comes before the first rule that names a script
         self.assertLess(rules.index("Run each script"), rules.index("decision.py show"))
 
@@ -359,7 +359,7 @@ class TestCardTiersH0(unittest.TestCase):
         self.assertEqual(card.block("Open decisions"), ["- (none)"])
         self.assertEqual(card.block("Open questions"), ["- (none)"])
         here = (ROOT / "scripts" / "memory").resolve().as_posix()
-        self.assertLess(len(card.text) - len(here), 1450)  # without the path; pre-H0 ~1,470
+        self.assertLess(len(card.text) - len(here), 1540)  # without the path; pre-H0 ~1,470
 
     def test_five_short_all_in_full(self):
         ranked = dated(5, lambda i: f"use tool {i}")
@@ -595,7 +595,7 @@ class TestCardTiersH0(unittest.TestCase):
         self.assertEqual(len(line), 1)                           # one rule, not two
         self.assertIn("decision.py show D<n>", line[0])
         # questions too, not only edits
-        self.assertIn("Before answering about or editing an area: memory-search.py --related <file or topic> "
+        self.assertIn("Before answering about or editing an area: memory-search.py --related <file or topic> --about \"<request words>\" "
                       "(e.g. --related orders) once per topic per session", line[0])
         self.assertIn('(exit 3 = could not check, not "none")', line[0])
         self.assertIn("Against a live decision? Name it, ask before editing "
@@ -623,8 +623,8 @@ class TestCardTiersH0(unittest.TestCase):
         here = vc._card_scripts_dir()
         on, off = self._rules(), self._rules(settings='{"related": "off"}')
         self.assertLess(len(off) - len(here), 980)
-        self.assertLess(len(on) - len(here), 1230)
-        self.assertLess(len(on) - len(off), 260)
+        self.assertLess(len(on) - len(here), 1320)
+        self.assertLess(len(on) - len(off), 330)
 
     # ── settings ──
     def test_budgets_come_from_decisions_json(self):

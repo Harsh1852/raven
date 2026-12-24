@@ -729,8 +729,9 @@ def _card_lookup_rule(show_ok: bool, related_on: bool) -> str:
     if not related_on:
         return (f"- Before answering about or editing an area the full lines miss: {lookup} "
                 f"for short or also-live lines that may apply.\n")
-    return (f"- Before answering about or editing an area: memory-search.py --related <file or topic> "
-            f"(e.g. --related orders) once per topic per session, and {lookup} for short or also-live "
+    return (f"- Before answering about or editing an area: memory-search.py --related <file or topic> --about \"<request words>\" "
+            f"(e.g. --related orders) once per topic per session, plus the topic it touches "
+            f"(money: payments), and {lookup} for short or also-live "
             f"lines that may apply (exit 3 = could not check, not \"none\"). Against a live decision? "
             f"Name it, ask before editing (keep it / replace D<n> / change the request). Only related? "
             f"Mention it.\n")

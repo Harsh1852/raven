@@ -206,6 +206,8 @@ Read-only keyword search. No index, no model call, no network, nothing is writte
 
 ## Related (`--related`)
 
+**Ranking (`--about "<words>"`).** With `--about`, the topic's live decisions are ordered by how many of those words they share (stop words and words under 3 characters skipped; refund ~ refunds), then by date, and each match is tagged `[matches: …]`. An old decision that fits the request is listed first instead of being cut by the 40-line cap. Word overlap only, no model call. The card rule passes the request's key words.
+
 **When the agent runs it.** The card's lookup rule tells the agent to run it before answering about or editing an area (a file, or a topic for a question), once per topic per session, and to ask before an edit that would go against a live decision (keep the decision / replace D<n> / change the request); a decision that only relates is mentioned in the reply. This is an instruction on the card, not a hook: nothing enforces it, and whether a change conflicts with a decision is the agent's judgement (the scripts do not compare meanings). There is no PreToolUse hook for it. Turn it off with `"related": "off"` in `.raven/decisions.json`; the `show` / keyword part of the rule stays.
 
 "What is recorded about the code I'm about to change?" Read-only, like `recall`: no model call, no network, nothing written.

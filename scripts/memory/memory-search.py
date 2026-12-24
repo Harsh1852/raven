@@ -5,7 +5,7 @@ Read-only, rule-based: no index, no model call, no network, no writes.
 Run it only when the user asks to look something up.
 
   memory-search.py "<words>" [--limit N] [--any] [--project P] [--all-projects]
-  memory-search.py --related <path|topic> [--project P] [--all] [--limit N]
+  memory-search.py --related <path|topic> [--about "<words>"] [--project P] [--all] [--limit N]
 
 Searches, for the project (default: from .raven/manifest.json or git):
   - the hub              ~/RavenVault/projects/<project>.md
@@ -321,7 +321,7 @@ def _mask(text: str) -> str:
 
 
 # --- --related: what is recorded about a file or a topic (Stage H2) ---------------------------
-RELATED_DECISIONS = 8
+RELATED_DECISIONS = 40  # one line each; old decisions must not be cut (A/B study 2026-12-24)
 RELATED_PROPOSALS = 3
 RELATED_SESSIONS = 5
 _ENTRY_RE = re.compile(r"^## Session Entry", re.M)
@@ -408,8 +408,30 @@ def _looks_like_path(target: str, root: pathlib.Path) -> bool:
         return False
 
 
+def _about_words(about: str) -> list[str]:
+    """Words of the request worth matching: 3+ characters, not a stop word, lower case, unique."""
+    out: list[str] = []
+    for w in re.findall(r"[a-z0-9]+", (about or "").lower()):
+        if len(w) >= 3 and w not in RETRY_STOP_WORDS and w not in out:
+            out.append(w)
+    return out
+
+
+def _same_word(a: str, b: str) -> bool:
+    """refund ~ refunds ~ refunded: equal, or a shared stem of 5+ characters."""
+    if a == b:
+        return True
+    n = min(len(a), len(b))
+    return n >= 5 and a[:5] == b[:5] and abs(len(a) - len(b)) <= 3
+
+
+def _matches(text: str, words: list[str]) -> list[str]:
+    tokens = set(re.findall(r"[a-z0-9]+", text.lower()))
+    return [w for w in words if any(_same_word(w, t) for t in tokens)]
+
+
 def related(target: str, *, project: str, root: pathlib.Path, limit: int = RELATED_DECISIONS,
-            show_all: bool = False) -> tuple[int, list[str]]:
+            show_all: bool = False, about: str = "") -> tuple[int, list[str]]:
     """(exit code, output lines) for --related. Lines are not masked yet: run() masks them."""
     import decision as dec_mod  # noqa: E402 — same folder; imported here so plain search never needs it
     import topics as topics_mod  # noqa: E402
@@ -448,7 +470,10 @@ def related(target: str, *, project: str, root: pathlib.Path, limit: int = RELAT
     rows = dec_mod.hub_decisions(hub_text)
     live = [r for r in rows if not r["struck"]]
     mine = [r for r in rows if topic in (r.get("topics") or []) and (show_all or not r["struck"])]
-    mine.sort(key=lambda r: (not r["struck"], r["date"], r["id"]), reverse=True)  # live first, newest first
+    words = _about_words(about)
+    hits = {id(r): _matches(r["text"], words) for r in mine} if words else {}
+    # live first; with --about, most matching words first; then newest first
+    mine.sort(key=lambda r: (not r["struck"], len(hits.get(id(r), [])), r["date"], r["id"]), reverse=True)
     props = [r for r in dec_mod.hub_proposals(hub_text)
              if r["state"] == "proposed" and topic in (r.get("topics") or [])]
     props.sort(key=lambda r: (r["date"], r["id"]), reverse=True)
@@ -466,7 +491,9 @@ def related(target: str, *, project: str, root: pathlib.Path, limit: int = RELAT
                 by = f" (replaced by D{r['replaced_by']})" if r.get("replaced_by") else " (replaced)"
                 out.append(f"  ~~D{r['id']}~~  {r['date']}  {text}{by}")
             else:
-                out.append(f"  D{r['id']}  {r['date']}  {text}")
+                why = hits.get(id(r))
+                tag = f"  [matches: {', '.join(why)}]" if why else ""
+                out.append(f"  D{r['id']}  {r['date']}  {text}{tag}")
         if len(mine) > limit:
             out.append(f"  (+{len(mine) - limit} more; use --limit)")
     else:
@@ -522,6 +549,8 @@ def run(argv: list[str], *, root: Optional[pathlib.Path] = None, out=None, err=N
     ap.add_argument("query", nargs="?", default=None, help="words to look for")
     ap.add_argument("--related", metavar="PATH|TOPIC",
                     help="what is recorded about a file or a topic (decisions, proposals, concept, sessions)")
+    ap.add_argument("--about", metavar="WORDS", default="",
+                    help="with --related: rank the topic's decisions by these words (the request), then by date")
     ap.add_argument("--all", action="store_true", dest="show_all",
                     help="with --related: also list replaced decisions, struck")
     ap.add_argument("--limit", type=_parse_limit, default=DEFAULT_LIMIT, help="most results to show")
@@ -548,13 +577,16 @@ def run(argv: list[str], *, root: Optional[pathlib.Path] = None, out=None, err=N
             if vc.redact_text_checked("") is None:
                 raise Unavailable("secret masking is unavailable, so nothing is printed")
             code, lines = related(args.related, project=project, root=root, limit=limit,
-                                  show_all=args.show_all)
+                                  show_all=args.show_all, about=args.about)
             masked = [_mask(ln) for ln in lines]
         except Unavailable as exc:
             return _could_not_check(out, err, exc)
         for ln in masked:
             print(ln, file=out)
         return code
+    if args.about:
+        print("memory-search: --about goes with --related", file=err)
+        return 2
     if args.show_all:
         print("memory-search: --all goes with --related", file=err)
         return 2
