@@ -2468,19 +2468,35 @@ def render_knowledge_graph_section(
     // Shared by both views. `current` is what rebuild() drew; the view-specific parts are
     // offlinePos/offlineSize (offline SVG) and visData (vis-network DataSets).
     const PATH_COLOR = '#38bdf8';
+    // vis-network physics: repulsion and spring length grow with the number of boxes. Up to 20 boxes
+    // it is as compact as before (-12000, vis's default spring length 95); by 120 boxes it reaches
+    // the spacing a big graph needs to come to rest without boxes touching (measured: 142 boxes,
+    // about -60000 / 280). The push-apart pass keeps boxes from overlapping at any size.
+    const visPhysics = (count) => {{
+      const t = Math.min(1, Math.max(0, (count - 20) / 100));
+      return {{
+        gravitationalConstant: Math.round(-12000 - 48000 * t), centralGravity: 0.3 - 0.1 * t,
+        springLength: Math.round(95 + 185 * t), springConstant: 0.04 - 0.02 * t, damping: 0.6, avoidOverlap: 1
+      }};
+    }};
     let current = {{ nodes: [], edges: [] }};
     let egoAnchor = null;
     let offlinePos = {{}}, offlineSize = {{}};
     let visData = null;
     const toolMsg = (text) => {{ const m = document.getElementById('kg-tool-msg'); if (m) m.textContent = text || ''; }};
     const egoOn = () => {{ const c = document.getElementById('kg-ego'); return !c || c.checked; }};
-    // A box grows with its links, relative to the busiest box shown: one link (or none) is 1×,
-    // the busiest is 2.5×, log scale in between.
-    const SIZE_MAX = 2.5;
-    const sizeFactor = (deg, maxDeg) => {{
-      const lo = Math.log(2), hi = Math.log(1 + Math.max(maxDeg || 0, 2));
-      const t = Math.max(0, (Math.log(1 + (deg || 0)) - lo) / (hi - lo));
-      return Math.round((1 + (SIZE_MAX - 1) * Math.min(1, t)) * 100) / 100;
+    // Box size by type, largest first: project, session, concept, then decisions and proposals.
+    // Each type has its own band and never overlaps the next; within a band a box grows with its
+    // links, relative to the busiest box of that type (log scale).
+    const SIZE_BANDS = {{
+      project: [2.3, 2.6], session: [1.8, 2.05], concept: [1.4, 1.65],
+      decision: [1.0, 1.2], unknown: [1.0, 1.2]
+    }};
+    const sizeFactor = (deg, maxDeg, type) => {{
+      const [lo, hi] = SIZE_BANDS[type] || SIZE_BANDS.unknown;
+      const a = Math.log(2), b = Math.log(1 + Math.max(maxDeg || 0, 2));
+      const t = Math.max(0, Math.min(1, (Math.log(1 + (deg || 0)) - a) / (b - a)));
+      return Math.round((lo + (hi - lo) * t) * 100) / 100;
     }};
     function degreeMap(edges) {{
       const d = {{}};
@@ -2655,7 +2671,7 @@ def render_knowledge_graph_section(
         temp *= 0.985;
       }}
       // Boxes are wide: push apart any that still overlap, along the axis that overlaps less.
-      for (let pass = 0; pass < 60; pass++) {{
+      for (let pass = 0; pass < 400; pass++) {{  // until nothing overlaps (usually far fewer)
         let moved = false;
         for (let i = 0; i < n; i++) {{
           for (let j = i + 1; j < n; j++) {{
@@ -2677,7 +2693,7 @@ def render_knowledge_graph_section(
         minX = Math.min(minX, p.x); maxX = Math.max(maxX, p.x);
         minY = Math.min(minY, p.y); maxY = Math.max(maxY, p.y);
       }});
-      const PAD_X = BOX_W * 1.25 + 12, PAD_TOP = BOX_H * 1.25 + 34, PAD_BOTTOM = BOX_H * 1.25 + 12;  // room for a 2.5× box
+      const PAD_X = BOX_W * 1.3 + 12, PAD_TOP = BOX_H * 1.3 + 34, PAD_BOTTOM = BOX_H * 1.3 + 12;  // room for a 2.6× box
       const SVG_W = Math.max(viewW, maxX - minX + 2 * PAD_X);
       const SVG_H = Math.max(320, maxY - minY + PAD_TOP + PAD_BOTTOM);
       const shiftX = (SVG_W - (maxX - minX)) / 2 - minX, shiftY = PAD_TOP - minY;
@@ -2830,8 +2846,12 @@ def render_knowledge_graph_section(
 
       // Size by links (links drawn now, so hidden boxes do not count), then the tools' state.
       const deg = degreeMap(edgesArr);
-      const maxDeg = Math.max(0, ...Object.values(deg));
-      nodesArr.forEach(n => {{ n.size = sizeFactor(deg[n.id], maxDeg); n.degree = deg[n.id] || 0; }});
+      const maxDegByType = {{}};
+      nodesArr.forEach(n => {{ maxDegByType[n.type] = Math.max(maxDegByType[n.type] || 0, deg[n.id] || 0); }});
+      nodesArr.forEach(n => {{
+        n.size = sizeFactor(deg[n.id], maxDegByType[n.type], n.type);
+        n.degree = deg[n.id] || 0;
+      }});
       current = {{ nodes: nodesArr, edges: edgesArr }};
       egoAnchor = null; visData = null; toolMsg('');
       const names = document.getElementById('kg-names');
@@ -2871,11 +2891,84 @@ def render_knowledge_graph_section(
           visData = data;
           container.scrollLeft = 0; container.scrollTop = 0;  // the offline view may have scrolled the box
           network = new vis.Network(container, data, {{
-            physics: {{ stabilization: true, barnesHut: {{ gravitationalConstant: -12000 }} }},
+            physics: {{
+              stabilization: {{ iterations: 600 }},
+              minVelocity: 2,  // come to rest (and fire 'stabilized') instead of jiggling forever
+              barnesHut: visPhysics(visNodes.length)
+            }},
             interaction: {{ hover: true, tooltipDelay: 80, multiselect: false }},
             nodes: {{ font: {{ color: '#e2e8f0', size: 12 }} }}
           }});
-          network.once('stabilizationIterationsDone', function() {{ network.fit({{ animation: false }}); }});
+          // avoidOverlap treats a box as a circle, so wide boxes can still touch. Keep them apart by
+          // their real size: a full push-apart after the first layout, then one light pass on every
+          // frame while physics runs (boxes are nudged apart as they move, so the graph stays
+          // springy without boxes sitting on each other). A box being dragged is never pushed.
+          const ids = visNodes.map(n => n.id);
+          const half = {{}};
+          const dragging = new Set();
+          let sized = false;
+          const measure = function() {{
+            ids.forEach(id => {{
+              const b = network.getBoundingBox(id);
+              half[id] = {{ w: (b.right - b.left) / 2 + 8, h: (b.bottom - b.top) / 2 + 8 }};
+            }});
+            sized = true;
+          }};
+          const pushApart = function(passes) {{
+            // Works on vis-network's own node positions, so physics carries on from where boxes end up.
+            const bodyNodes = network.body.nodes;
+            let any = false;
+            for (let pass = 0; pass < passes; pass++) {{
+              let moved = false;
+              for (let i = 0; i < ids.length; i++) {{
+                const a = bodyNodes[ids[i]], ha = half[ids[i]];
+                if (!a || !ha) continue;
+                for (let j = i + 1; j < ids.length; j++) {{
+                  const b = bodyNodes[ids[j]], hb = half[ids[j]];
+                  if (!b || !hb) continue;
+                  const ox = ha.w + hb.w - Math.abs(a.x - b.x), oy = ha.h + hb.h - Math.abs(a.y - b.y);
+                  if (ox <= 0 || oy <= 0) continue;
+                  moved = any = true;
+                  const fa = dragging.has(ids[i]) ? 0 : 1, fb = dragging.has(ids[j]) ? 0 : 1;
+                  const share = (fa + fb) || 1;
+                  if (ox < oy) {{
+                    const d = (a.x < b.x ? -1 : 1) * ox;
+                    a.x += d * fa / share; b.x -= d * fb / share;
+                  }} else {{
+                    const d = (a.y < b.y ? -1 : 1) * oy;
+                    a.y += d * fa / share; b.y -= d * fb / share;
+                  }}
+                }}
+              }}
+              if (!moved) break;
+            }}
+            return any;
+          }};
+          // Settle time limit: a big graph can keep drifting for half a minute after a drop. Give it
+          // a moment to react, then push boxes apart once and stop the motion. A new drag restarts
+          // physics as usual.
+          let restTimer = null;
+          const restAfter = function(ms) {{
+            clearTimeout(restTimer);
+            restTimer = setTimeout(function() {{
+              if (sized) pushApart(400);
+              network.stopSimulation();
+            }}, ms);
+          }};
+          network.on('dragStart', p => {{ clearTimeout(restTimer); (p.nodes || []).forEach(id => dragging.add(id)); }});
+          network.on('dragEnd', () => {{ dragging.clear(); restAfter(2500); }});
+          network.once('stabilizationIterationsDone', function() {{
+            measure();
+            pushApart(400);
+            network.fit({{ animation: false }});
+            restAfter(3000);
+          }});
+          network.on('beforeDrawing', function() {{ if (sized) pushApart(1); }});
+          let firstRest = true;
+          network.on('stabilized', function() {{
+            if (sized) pushApart(400);
+            if (firstRest) {{ firstRest = false; network.fit({{ animation: false }}); }}  // first settle: show it all
+          }});
           network.on('click', function(params) {{
             const shift = !!(params.event && params.event.srcEvent && params.event.srcEvent.shiftKey);
             if (params.nodes && params.nodes.length) onNodeClick(params.nodes[0], shift);

@@ -472,7 +472,8 @@ class TestHubs(unittest.TestCase):
                       "visibleAbove", "', hidden)'", "TOUCHED_EDGE", "e.rel !== 'touched'",
                       # graph tools: size by links, ego mode, search, path
                       'id="kg-search"', 'id="kg-ego"', 'id="kg-path-go"', "function shortestPath",
-                      "const sizeFactor", "onNodeClick(", "data-eid="):  # unchecked types pass their links through
+                      "const sizeFactor", "onNodeClick(", "data-eid=",
+                      "avoidOverlap: 1", "pushApart(400)", "'beforeDrawing'", "minVelocity", "restAfter(2500)"):  # no overlaps, physics on  # unchecked types pass their links through
             self.assertIn(piece, html)
         self.assertNotIn("hierarchical", html)
 
